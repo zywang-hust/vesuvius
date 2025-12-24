@@ -49,7 +49,6 @@ EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
 INIT_FILTERS = 32
-DROPOUT_PROB = 0.2
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -255,7 +254,6 @@ class VesuviusModule(pl.LightningModule):
             blocks_down=(1, 2, 2, 4),
             blocks_up=(1, 1, 1),
             dsdepth=3,
-            dropout_prob=DROPOUT_PROB,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
