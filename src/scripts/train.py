@@ -1,141 +1,286 @@
 #!/usr/bin/env python3
 """
-训练脚本 - Vesuvius Challenge Surface Detection
+Kaggle 训练脚本 - Vesuvius Challenge Surface Detection
 
-- Model: MedNeXt (ConvNeXt-based, 2023)
-- Loss: TverskyLoss(α=0.5, β=0.5) + DiceCELoss
-- Input: 160³
-- Batch: 1, Accumulate: 24 (有效 batch=24)
-- LR: 1e-3, WD: 1e-4
-- Scheduler: 10-epoch Warmup + CosineAnnealingLR
-- Gradient Clip: 1.0
-- Precision: 16-mixed
-- Epochs: 200, Early Stop: 20
+专为 Kaggle 环境优化:
+- Model: SegResNetDS (Deep Supervision)
+- Input: 256³ float16
+- Data: /kaggle/input/vesuvius-3d-npy256-fp16
 """
 
 import argparse
 from datetime import datetime
 
 import torch
+import torch.nn as nn
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
-import sys
+import os
 from pathlib import Path
+from typing import List, Tuple, Optional
 
-# 添加 src 目录到 Python 路径
-_SCRIPT_DIR = Path(__file__).resolve().parent
-_SRC_DIR = _SCRIPT_DIR.parent
-sys.path.insert(0, str(_SRC_DIR))
+import numpy as np
+import pandas as pd
+from torch.utils.data import Dataset, DataLoader
 
-from core.models import build_model
-from losses.combined import CombinedLoss
-from data.dataset import VesuviusDataModule
+import monai.transforms as MT
+from monai.networks.nets import SegResNetDS
+from monai.losses import TverskyLoss, DiceCELoss
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "mednext"
-MODEL_INPUT_SIZE = 160
-BATCH_SIZE = 1
-ACCUMULATE_GRAD_BATCHES = 24  # 有效 batch = 1 × 24 = 24
+MODEL_NAME = "segresnetds"
+MODEL_INPUT_SIZE = 256
 MAX_EPOCHS = 200
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 WARMUP_EPOCHS = 10
+ACCUMULATE_GRAD_BATCHES = 4
 
 # Early Stopping 配置
 EARLY_STOP_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
-INIT_FILTERS = 32  # SegResNetDS 默认值
+INIT_FILTERS = 32
 DROPOUT_PROB = 0.2
 
 # 数据划分
 VAL_RATIO = 0.2
 
-# 数据 - 使用绝对路径
-SCRIPT_DIR = Path(__file__).parent
-DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160")
-NUM_WORKERS = 8
+# Kaggle 数据目录
+DATA_DIR = "/kaggle/input/vesuvius-3d-npy256-fp16"
+NUM_WORKERS = 4
 
-# 调试/离线模式
-DEBUG_MODE = False  # True: fast_dev_run=2
-OFFLINE_MODE = False  # True: wandb offline
+# WandB
+WANDB_PROJECT = "vesuvius-challenge"
+WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 # ========================================================================
 
 
-class VesuviusModule(pl.LightningModule):
-    """
-    Lightning Module - Vesuvius Surface Detection
-    """
+# ==================== Loss ====================
+class CombinedLoss(nn.Module):
+    """TverskyLoss(α=0.5, β=0.5) + DiceCELoss"""
 
-    def __init__(
-        self,
-        model_name: str = MODEL_NAME,
-        input_size: int = MODEL_INPUT_SIZE,
-        lr: float = LEARNING_RATE,
-        weight_decay: float = WEIGHT_DECAY,
-        max_epochs: int = MAX_EPOCHS,
-        init_filters: int = INIT_FILTERS,
-        dropout_prob: float = DROPOUT_PROB,
-    ):
+    def __init__(self, ignore_index: int = 2):
+        super().__init__()
+        self.ignore_index = ignore_index
+
+        self.tversky = TverskyLoss(
+            softmax=True,
+            to_onehot_y=False,
+            include_background=True,
+            alpha=0.5,
+            beta=0.5,
+        )
+
+        self.dice_ce = DiceCELoss(
+            softmax=True,
+            to_onehot_y=False,
+            include_background=True,
+        )
+
+    def forward(self, logits, targets, return_dict=False):
+        mask = (targets != self.ignore_index)
+        targets_sq = targets.squeeze(1)
+        targets_clean = torch.where(
+            mask.squeeze(1),
+            targets_sq,
+            torch.tensor(0, device=targets.device, dtype=targets_sq.dtype)
+        )
+
+        targets_onehot = torch.nn.functional.one_hot(
+            targets_clean.long(), num_classes=logits.shape[1]
+        ).float()
+        targets_onehot = targets_onehot.permute(0, 4, 1, 2, 3)
+        targets_masked = targets_onehot * mask.float()
+
+        loss_tversky = self.tversky(logits, targets_masked)
+        loss_dice_ce = self.dice_ce(logits, targets_masked)
+        total_loss = loss_tversky + loss_dice_ce
+
+        if return_dict:
+            return {"loss": total_loss, "tversky": loss_tversky, "dice_ce": loss_dice_ce}
+        return total_loss
+
+
+# ==================== Dataset ====================
+class VesuviusDataset(Dataset):
+    """3D CT volume dataset - float16 版本"""
+
+    def __init__(self, image_paths: List[str], label_paths: List[str]):
+        self.image_paths = image_paths
+        self.label_paths = label_paths
+
+    def __len__(self) -> int:
+        return len(self.image_paths)
+
+    def __getitem__(self, idx: int):
+        # 加载 float16 数据
+        image = np.load(self.image_paths[idx])  # 已经是 float16
+        label = np.load(self.label_paths[idx]).astype(np.uint8)
+        frag_id = Path(self.image_paths[idx]).stem
+
+        image_t = torch.from_numpy(image).half()  # float16
+        label_t = torch.from_numpy(label).to(torch.uint8)
+
+        return image_t, label_t, frag_id
+
+
+def custom_collate(batch):
+    return batch
+
+
+def split_sequential(data_dir: str, val_ratio: float = 0.2):
+    """按顺序划分: 前 80% train, 后 20% val"""
+    data_dir = Path(data_dir)
+
+    csv_path = data_dir / "train.csv"
+    if not csv_path.exists():
+        csv_path = Path("/kaggle/input/vesuvius-challenge-3d-scrolls") / "train.csv"
+
+    df = pd.read_csv(csv_path)
+
+    all_images, all_labels = [], []
+    for _, row in df.iterrows():
+        vol_id = row["id"]
+        img_path = str(data_dir / "images" / f"{vol_id}.npy")
+        lbl_path = str(data_dir / "labels" / f"{vol_id}.npy")
+
+        if os.path.exists(img_path):
+            all_images.append(img_path)
+            all_labels.append(lbl_path)
+
+    train_size = int(len(all_images) * (1 - val_ratio))
+
+    print(f"Sequential split: Train={train_size}, Val={len(all_images) - train_size}")
+    return (all_images[:train_size], all_labels[:train_size],
+            all_images[train_size:], all_labels[train_size:])
+
+
+class VesuviusDataModule(pl.LightningDataModule):
+    """DataModule with GPU augmentation"""
+
+    def __init__(self, data_dir: str, batch_size: int = 1, num_workers: int = 4, val_ratio: float = 0.2):
+        super().__init__()
+        self.data_dir = data_dir
+        self.batch_size = batch_size
+        self.num_workers = num_workers
+        self.val_ratio = val_ratio
+        self.train_transforms = self._get_train_transforms()
+        self.val_transforms = MT.Compose([])
+
+    def _get_train_transforms(self):
+        return MT.Compose([
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            MT.RandRotated(
+                keys=["image", "label"],
+                range_x=0.52, range_y=0.52, range_z=0.52,
+                prob=0.5, keep_size=True,
+                mode=["bilinear", "nearest"],
+            ),
+            MT.RandCoarseDropoutd(
+                keys=["image"], holes=20, spatial_size=(38, 38, 38),
+                dropout_holes=True, fill_value=0, prob=0.5,
+            ),
+            MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
+            MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
+        ])
+
+    def setup(self, stage=None):
+        train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
+            self.data_dir, val_ratio=self.val_ratio
+        )
+        self.train_dataset = VesuviusDataset(train_imgs, train_lbls)
+        self.val_dataset = VesuviusDataset(val_imgs, val_lbls)
+
+    def train_dataloader(self):
+        return DataLoader(
+            self.train_dataset, batch_size=self.batch_size, shuffle=True,
+            num_workers=self.num_workers, collate_fn=custom_collate,
+            pin_memory=True, persistent_workers=self.num_workers > 0,
+            prefetch_factor=4 if self.num_workers > 0 else None, drop_last=True,
+        )
+
+    def val_dataloader(self):
+        return DataLoader(
+            self.val_dataset, batch_size=self.batch_size, shuffle=False,
+            num_workers=self.num_workers, collate_fn=custom_collate,
+            pin_memory=True, persistent_workers=self.num_workers > 0,
+            prefetch_factor=4 if self.num_workers > 0 else None,
+        )
+
+    def on_after_batch_transfer(self, batch, dataloader_idx):
+        if not isinstance(batch, list):
+            return batch
+
+        device = self.trainer.strategy.root_device
+        transforms = self.train_transforms if self.trainer.training else self.val_transforms
+
+        images = torch.stack([x for x, y, fid in batch]).to(device, non_blocking=True)
+        labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
+        frag_ids = [fid for x, y, fid in batch]
+
+        x_list, y_list = [], []
+        for i in range(len(frag_ids)):
+            data = {"image": images[i], "label": labels[i]}
+            data = transforms(data)
+            x_list.append(data["image"])
+            y_list.append(data["label"])
+
+        return torch.stack(x_list), torch.stack(y_list).long(), frag_ids
+
+
+# ==================== Model ====================
+class VesuviusModule(pl.LightningModule):
+    """Lightning Module - SegResNetDS"""
+
+    def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        # 模型 - SegResNet
-        self.model = build_model(
-            name=model_name,
+        self.model = SegResNetDS(
+            spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            init_filters=init_filters,
-            dropout_prob=dropout_prob,
+            init_filters=INIT_FILTERS,
+            blocks_down=(1, 2, 2, 4),
+            blocks_up=(1, 1, 1),
+            dsdepth=3,
+            dropout_prob=DROPOUT_PROB,
         )
 
-        # Loss
         self.loss_fn = CombinedLoss(ignore_index=2)
-
-        # 验证时收集预测
-        self.val_preds = []
-        self.val_labels = []
 
     def forward(self, x):
         return self.model(x)
 
     def training_step(self, batch, batch_idx):
-        """训练步骤 - 支持 Deep Supervision"""
         images, labels, frag_ids = batch
         batch_size = images.shape[0]
 
-        # 前向传播
-        outputs = self(images)  # SegResNetDS 返回 list
+        outputs = self(images)
 
-        # Deep Supervision: 对多尺度输出计算 loss
         if isinstance(outputs, list):
             total_loss = 0
-            weights = [1.0, 0.5, 0.25]  # 主输出权重最高
+            weights = [1.0, 0.5, 0.25]
             loss_dict_main = None
             for i, logits in enumerate(outputs):
-                # 下采样 label 到对应尺度
                 if i == 0:
                     target = labels
                 else:
                     scale = 2 ** i
-                    # labels: (B, 1, D, H, W)
-                    if labels.dim() == 4:
-                        lbl = labels.float().unsqueeze(1)
-                    else:
-                        lbl = labels.float()
-                    # 保持 (B, 1, D, H, W) 格式
+                    lbl = labels.float() if labels.dim() == 5 else labels.float().unsqueeze(1)
                     target = torch.nn.functional.interpolate(
-                        lbl,
-                        scale_factor=1/scale,
-                        mode='nearest'
+                        lbl, scale_factor=1/scale, mode='nearest'
                     ).long()
 
                 loss_dict = self.loss_fn(logits, target, return_dict=True)
@@ -148,7 +293,6 @@ class VesuviusModule(pl.LightningModule):
             loss_dict_main = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict_main["loss"]
 
-        # 记录
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
         self.log("train/tversky", loss_dict_main["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
         self.log("train/dice_ce", loss_dict_main["dice_ce"], on_step=False, on_epoch=True, batch_size=batch_size)
@@ -156,25 +300,18 @@ class VesuviusModule(pl.LightningModule):
         return loss_val
 
     def validation_step(self, batch, batch_idx):
-        """验证步骤 - 只用主输出"""
         images, labels, frag_ids = batch
         batch_size = images.shape[0]
 
-        # 前向传播
         outputs = self(images)
-
-        # Deep Supervision: 只用第一个输出（全分辨率）
         logits = outputs[0] if isinstance(outputs, list) else outputs
 
-        # 计算 loss
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
 
-        # 计算 Dice (简单的二分类 dice)
-        preds = torch.softmax(logits, dim=1)[:, 1:2]  # (B, 1, D, H, W) - 取 class 1 的概率
-        mask = (labels != 2)  # 忽略 class 2
+        preds = torch.softmax(logits, dim=1)[:, 1:2]
+        mask = (labels != 2)
 
-        # 简单 Dice
         preds_bin = (preds > 0.5).float()
         labels_bin = (labels == 1).float()
 
@@ -182,84 +319,53 @@ class VesuviusModule(pl.LightningModule):
         union = ((preds_bin + labels_bin) * mask.float()).sum()
         dice = (2.0 * intersection + 1e-6) / (union + 1e-6)
 
-        # 记录
         self.log("val/loss", loss_val, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
         self.log("val/dice_score", dice, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/dice_ce", loss_dict["dice_ce"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
         return {"val_loss": loss_val, "val_dice": dice}
 
     def configure_optimizers(self):
-        """配置优化器和调度器 - 10-epoch Warmup + CosineAnnealing"""
-        # AdamW
-        optimizer = AdamW(
-            self.parameters(),
-            lr=self.hparams.lr,
-            weight_decay=self.hparams.weight_decay,
-        )
+        optimizer = AdamW(self.parameters(), lr=self.hparams.lr, weight_decay=self.hparams.weight_decay)
 
-        # Warmup: 前 10 个 epoch 线性升到目标 LR
         warmup_scheduler = LambdaLR(
-            optimizer,
-            lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS),
+            optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
         )
-
-        # Cosine: 从 warmup 结束后开始
         cosine_scheduler = CosineAnnealingLR(
-            optimizer,
-            T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS),
-            eta_min=1e-6,
+            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=1e-6
         )
-
-        # 组合: Warmup (epoch 0-9) → Cosine (其余 epoch)
         scheduler = SequentialLR(
-            optimizer,
-            schedulers=[warmup_scheduler, cosine_scheduler],
-            milestones=[WARMUP_EPOCHS],
+            optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[WARMUP_EPOCHS]
         )
 
-        return {
-            "optimizer": optimizer,
-            "lr_scheduler": {
-                "scheduler": scheduler,
-                "interval": "epoch",
-            },
-        }
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
 
 
+# ==================== Main ====================
 def main():
-    # 检查数据目录
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
+
     if not Path(DATA_DIR).exists():
         print(f"Data directory not found: {DATA_DIR}")
-        print(f"Run preprocessing first: python -m data.preprocess --size {MODEL_INPUT_SIZE}")
         return
 
-    # ========== DataModule ==========
     dm = VesuviusDataModule(
         data_dir=DATA_DIR,
-        input_size=MODEL_INPUT_SIZE,
-        batch_size=BATCH_SIZE,
+        batch_size=args.batch_size,
         num_workers=NUM_WORKERS,
         val_ratio=VAL_RATIO,
     )
     dm.setup()
 
-    # ========== Model ==========
-    model = VesuviusModule(
-        lr=LEARNING_RATE,
-        weight_decay=WEIGHT_DECAY,
-        max_epochs=MAX_EPOCHS,
-        init_filters=INIT_FILTERS,
-        dropout_prob=DROPOUT_PROB,
-    )
+    model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
-    # ========== Callbacks ==========
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"mednext_160_k7_{timestamp}"
+    run_name = f"segresnetds_256_kaggle_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
-        dirpath=f"../logs/{run_name}/checkpoints",
+        dirpath=f"/kaggle/working/checkpoints",
         filename="epoch_{epoch:03d}_dice_{val/dice_score:.4f}",
         monitor="val/dice_score",
         mode="max",
@@ -270,50 +376,33 @@ def main():
 
     lr_monitor = LearningRateMonitor(logging_interval="epoch")
 
-    # Early Stopping
     early_stop = EarlyStopping(
         monitor="val/dice_score",
         mode="max",
         patience=EARLY_STOP_PATIENCE,
         min_delta=EARLY_STOP_MIN_DELTA,
         verbose=True,
-        check_on_train_epoch_end=False,
     )
 
     callbacks = [checkpoint_callback, lr_monitor, early_stop]
 
-    # ========== Logger ==========
-    if not DEBUG_MODE:
-        wandb_logger = WandbLogger(
-            entity="1278117059-huazhong-university-of-science-and-technology",
-            project="vesuvius-challenge",
-            name=run_name,
-            save_dir="../logs",
-            offline=OFFLINE_MODE,
-        )
-        wandb_logger.experiment.config.update({
-            "model": MODEL_NAME,
-            "input_size": MODEL_INPUT_SIZE,
-            "batch_size": BATCH_SIZE,
-            "accumulate": ACCUMULATE_GRAD_BATCHES,
-            "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
-            "lr": LEARNING_RATE,
-            "weight_decay": WEIGHT_DECAY,
-            "gradient_clip": GRADIENT_CLIP_VAL,
-            "precision": PRECISION,
-            "epochs": MAX_EPOCHS,
-            "scheduler": f"warmup{WARMUP_EPOCHS}+cosine",
-            "warmup_epochs": WARMUP_EPOCHS,
-            "val_ratio": VAL_RATIO,
-            "init_filters": INIT_FILTERS,
-            "dropout_prob": DROPOUT_PROB,
-            "loss": "TverskyLoss(α=0.5,β=0.5) + DiceCELoss",
-            "augmentation": "rot±30°, dropout24³×20holes",
-        })
-    else:
-        wandb_logger = None
+    wandb_logger = WandbLogger(
+        entity=WANDB_ENTITY,
+        project=WANDB_PROJECT,
+        name=run_name,
+        save_dir="/kaggle/working",
+        offline=args.offline,
+    )
+    wandb_logger.experiment.config.update({
+        "model": MODEL_NAME,
+        "input_size": MODEL_INPUT_SIZE,
+        "batch_size": args.batch_size,
+        "accumulate": ACCUMULATE_GRAD_BATCHES,
+        "lr": LEARNING_RATE,
+        "precision": PRECISION,
+        "loss": "TverskyLoss(α=0.5,β=0.5) + DiceCELoss",
+    })
 
-    # ========== Trainer ==========
     trainer = pl.Trainer(
         max_epochs=MAX_EPOCHS,
         accelerator="gpu",
@@ -327,45 +416,27 @@ def main():
         log_every_n_steps=10,
         val_check_interval=1.0,
         benchmark=True,
-        fast_dev_run=2 if DEBUG_MODE else False,
-        detect_anomaly=False,
-        enable_model_summary=False,
     )
 
     torch.set_float32_matmul_precision('medium')
 
-    # ========== 打印配置 ==========
     print("\n" + "="*60)
-    print("Training Configuration")
+    print("Kaggle Training - SegResNetDS 256³")
     print("="*60)
-    print(f"Model:           {MODEL_NAME}")
-    print(f"Input Size:      {MODEL_INPUT_SIZE}³")
-    print(f"Batch Size:      {BATCH_SIZE}")
-    print(f"Accumulate:      {ACCUMULATE_GRAD_BATCHES} (effective={BATCH_SIZE * ACCUMULATE_GRAD_BATCHES})")
-    print(f"Epochs:          {MAX_EPOCHS}")
-    print(f"Learning Rate:   {LEARNING_RATE}")
-    print(f"Weight Decay:    {WEIGHT_DECAY}")
-    print(f"Gradient Clip:   {GRADIENT_CLIP_VAL}")
-    print(f"Precision:       {PRECISION}")
-    print(f"Val Ratio:       {VAL_RATIO} (sequential split)")
-    print(f"Data Dir:        {DATA_DIR}")
-    print(f"Run Name:        {run_name}")
-    print(f"Loss:            TverskyLoss(α=0.5,β=0.5) + DiceCELoss")
+    print(f"Model:       {MODEL_NAME}")
+    print(f"Input:       {MODEL_INPUT_SIZE}³ (float16)")
+    print(f"Batch:       {args.batch_size}")
+    print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
+    print(f"Data:        {DATA_DIR}")
+    print(f"Offline:     {args.offline}")
     print("="*60 + "\n")
 
-    # 打印模型信息
-    total_params = sum(p.numel() for p in model.parameters())
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Model Parameters: {trainable_params/1e6:.1f}M / {total_params/1e6:.1f}M")
-    print(f"Train Samples: {len(dm.train_dataset)}")
-    print(f"Val Samples:   {len(dm.val_dataset)}")
-    print()
+    print(f"Train: {len(dm.train_dataset)}, Val: {len(dm.val_dataset)}")
 
-    # ========== Training ==========
     trainer.fit(model, dm)
 
     print("\nTraining completed!")
-    print(f"Checkpoints: ../logs/{run_name}/checkpoints/")
+    print("Checkpoints: /kaggle/working/checkpoints/")
 
 
 if __name__ == "__main__":
