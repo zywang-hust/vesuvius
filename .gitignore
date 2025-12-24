@@ -1,0 +1,26 @@
+# Data (raw files)
+/data/
+*.npy
+*.tif
+
+# Logs and checkpoints
+src/logs/
+logs/
+*.ckpt
+wandb/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Outputs
+outputs/
+
+# IDE
+.vscode/
+.idea/
+
+# System
+.DS_Store
