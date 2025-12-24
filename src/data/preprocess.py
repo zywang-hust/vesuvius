@@ -7,13 +7,13 @@
 - npy -> npy: 从已有 npy 文件 resize
 
 输出目录结构:
-  npy_192/
-    images/     # 192³ float32, shape (1, D, H, W)
-    labels/     # 192³ uint8, shape (1, D, H, W)
+  npy_256/
+    images/     # 256³ float32, shape (1, D, H, W)
+    labels/     # 256³ uint8, shape (1, D, H, W)
     train.csv
 
 优化:
-- 多进程并行 (默认 32 核)
+- 多进程并行 (默认 CPU 核数)
 - OMP_NUM_THREADS=1 避免 scipy zoom 内部多线程争用
 - maxtasksperchild=20 防止内存泄漏
 """
@@ -154,18 +154,18 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  # 从 raw tif 生成 192³
-  python -m data.preprocess --size 192 --data_dir ../data/raw --output_dir ../data/npy_192
+  # 从 raw tif 生成 256³
+  python -m data.preprocess --size 256 --data_dir ../data/raw --output_dir ../data/npy_256
 
-  # 从已有 npy 生成 128³
-  python -m data.preprocess --size 128 --data_dir ../data/npy_256 --output_dir ../data/npy_128
+  # 从已有 npy 生成 160³
+  python -m data.preprocess --size 160 --data_dir ../data/npy_256 --output_dir ../data/npy_160
         """
     )
     parser.add_argument("--data_dir", type=str, default="../data/raw",
                         help="输入目录 (raw 或 npy_xxx)")
-    parser.add_argument("--output_dir", type=str, default="../data/npy_192",
+    parser.add_argument("--output_dir", type=str, default="../data/npy_256",
                         help="输出目录")
-    parser.add_argument("--size", type=int, default=192,
+    parser.add_argument("--size", type=int, default=256,
                         help="目标尺寸 (立方体边长)")
     parser.add_argument("--num_workers", type=int, default=None,
                         help="并行进程数 (默认: min(CPU数, 32))")
