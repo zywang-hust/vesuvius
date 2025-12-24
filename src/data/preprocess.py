@@ -135,7 +135,8 @@ def process_single(args: tuple) -> tuple:
             label = label.astype(np.uint8)
 
         # 添加 channel 维度: (D, H, W) -> (1, D, H, W)
-        image = image[np.newaxis, ...].astype(np.float32)
+        # 使用 float16 存储 (GPU 计算也是 float16，无精度损失)
+        image = image[np.newaxis, ...].astype(np.float16)
         label = label[np.newaxis, ...].astype(np.uint8)
 
         # 保存

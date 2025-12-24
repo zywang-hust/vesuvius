@@ -43,15 +43,16 @@ class VesuviusDataset(Dataset):
             frag_id: str
         """
         # 加载数据 (npy 文件已经是 (1, D, H, W) 格式)
-        image = np.load(self.image_paths[idx]).astype(np.float32)
+        # 支持 float16 和 float32 格式
+        image = np.load(self.image_paths[idx])
         label = np.load(self.label_paths[idx]).astype(np.uint8)
 
         # 获取 frag_id
         frag_id = Path(self.image_paths[idx]).stem
 
-        # 转换为 torch tensor (优化：直接转 half 节省内存)
-        image_t = torch.from_numpy(image).half()  # float16
-        label_t = torch.from_numpy(label).to(torch.uint8)  # uint8 (只有 0/1/2)
+        # 转换为 torch tensor (直接用 half，支持 float16/float32 输入)
+        image_t = torch.from_numpy(image.astype(np.float16)).half()
+        label_t = torch.from_numpy(label).to(torch.uint8)
 
         return image_t, label_t, frag_id
 
