@@ -54,6 +54,9 @@ DS_WEIGHTS = [1.0, 0.5, 0.25]  # Deep Supervision loss weights
 # 数据划分
 VAL_RATIO = 0.2
 
+# 断点续训
+RESUME_CKPT = None  # 新 loss，从头训练
+
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
 DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160")
@@ -67,19 +70,30 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # ==================== Loss ====================
 class CombinedLoss(nn.Module):
-    """TverskyLoss(α=0.3, β=0.7) + CE - favor recall to avoid splits
+    """TverskyLoss(α=0.3, β=0.7) + FocalLoss(γ=2, α=0.75)
 
     Manual implementation to correctly handle ignore regions.
-    Previous bug: ignore regions (target=[0,0]) caused ALL predictions
-    to be counted as FP due to fp = pred * (1-target) = pred * [1,1]
+    - Tversky: 控制召回/精度平衡（宏观）
+    - Focal: 聚焦难分类样本，降低易分类背景的梯度贡献（微观）
     """
 
-    def __init__(self, ignore_index: int = 2, alpha: float = 0.3, beta: float = 0.7):
+    def __init__(
+        self,
+        ignore_index: int = 2,
+        tversky_alpha: float = 0.3,
+        tversky_beta: float = 0.7,
+        focal_gamma: float = 2.0,
+        focal_alpha: float = 0.75,
+    ):
         super().__init__()
         self.ignore_index = ignore_index
-        self.alpha = alpha  # FP weight (lower = tolerate false positives)
-        self.beta = beta    # FN weight (higher = penalize missing, favor recall)
+        # Tversky params
+        self.tversky_alpha = tversky_alpha  # FP weight
+        self.tversky_beta = tversky_beta    # FN weight
         self.smooth = 1e-5
+        # Focal params
+        self.focal_gamma = focal_gamma  # focusing parameter
+        self.focal_alpha = focal_alpha  # foreground class weight
 
     def forward(self, logits, targets, return_dict=False):
         """
@@ -90,7 +104,7 @@ class CombinedLoss(nn.Module):
         # Valid region mask (exclude ignore_index=2)
         mask = (targets != self.ignore_index).float()  # (B, 1, D, H, W)
 
-        # Foreground probability after softmax
+        # Softmax probabilities
         probs = torch.softmax(logits, dim=1)
         pred_fg = probs[:, 1:2]  # (B, 1, D, H, W)
 
@@ -98,23 +112,45 @@ class CombinedLoss(nn.Module):
         target_fg = (targets == 1).float()  # (B, 1, D, H, W)
 
         # ===== Tversky Loss (only on valid regions) =====
-        # Multiply by mask to exclude ignore regions from ALL terms
         tp = (pred_fg * target_fg * mask).sum()
-        fp = (pred_fg * (1 - target_fg) * mask).sum()  # mask ensures ignore regions contribute 0
+        fp = (pred_fg * (1 - target_fg) * mask).sum()
         fn = ((1 - pred_fg) * target_fg * mask).sum()
 
-        tversky = 1.0 - (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
-
-        # ===== Cross Entropy Loss (with ignore_index) =====
-        # PyTorch CE natively supports ignore_index
-        ce = nn.functional.cross_entropy(
-            logits, targets.squeeze(1).long(), ignore_index=self.ignore_index
+        tversky = 1.0 - (tp + self.smooth) / (
+            tp + self.tversky_alpha * fp + self.tversky_beta * fn + self.smooth
         )
 
-        total_loss = tversky + ce
+        # ===== Focal Loss (with ignore handling) =====
+        targets_sq = targets.squeeze(1)  # (B, D, H, W)
+        valid_mask = (targets_sq != self.ignore_index)
+
+        # Replace ignore with 0 (won't affect loss due to mask)
+        targets_clean = torch.where(valid_mask, targets_sq, torch.zeros_like(targets_sq))
+
+        # One-hot encoding
+        targets_onehot = nn.functional.one_hot(targets_clean.long(), num_classes=2)
+        targets_onehot = targets_onehot.permute(0, 4, 1, 2, 3).float()  # (B, 2, D, H, W)
+
+        # p_t: probability of true class
+        p_t = (probs * targets_onehot).sum(dim=1)  # (B, D, H, W)
+
+        # Focal weight: (1 - p_t)^gamma
+        focal_weight = (1 - p_t) ** self.focal_gamma
+
+        # Class weight: alpha for foreground, (1-alpha) for background
+        alpha_t = torch.where(targets_clean == 1, self.focal_alpha, 1 - self.focal_alpha)
+
+        # Focal loss: -alpha_t * (1-p_t)^gamma * log(p_t)
+        focal_ce = -torch.log(p_t.clamp(min=1e-8))
+        focal_per_pixel = alpha_t * focal_weight * focal_ce
+
+        # Mean over valid pixels only
+        focal = (focal_per_pixel * valid_mask.float()).sum() / (valid_mask.sum() + 1e-8)
+
+        total_loss = tversky + focal
 
         if return_dict:
-            return {"loss": total_loss, "tversky": tversky, "ce": ce}
+            return {"loss": total_loss, "tversky": tversky, "focal": focal}
         return total_loss
 
 
@@ -192,11 +228,11 @@ class VesuviusDataModule(pl.LightningDataModule):
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
-            # 遮挡
-            MT.RandCoarseDropoutd(
-                keys=["image"], holes=20, spatial_size=(24, 24, 24),
-                dropout_holes=True, fill_value=0, prob=0.5,
-            ),
+            # 遮挡 (暂时关闭)
+            # MT.RandCoarseDropoutd(
+            #     keys=["image"], holes=20, spatial_size=(24, 24, 24),
+            #     dropout_holes=True, fill_value=0, prob=0.5,
+            # ),
             # 强度变换
             MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),  # 对比度 ±15%
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
@@ -284,7 +320,7 @@ class VesuviusModule(pl.LightningModule):
                 raise ValueError(f"Invalid DS weights: {self.ds_weights} (sum={ds_weight_sum})")
 
             total_loss = 0
-            loss_components = {"tversky": 0, "ce": 0}
+            loss_components = {"tversky": 0, "focal": 0}
 
             for i, logits in enumerate(outputs):
                 # Downsample labels to match scale
@@ -301,20 +337,20 @@ class VesuviusModule(pl.LightningModule):
                 total_loss += weighted_loss
 
                 loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
-                loss_components["ce"] += loss_dict["ce"] * self.ds_weights[i]
+                loss_components["focal"] += loss_dict["focal"] * self.ds_weights[i]
 
             # Normalize so loss scale matches non-DS experiments (avoids implicit LR/clip changes).
             loss_val = total_loss / ds_weight_sum
             loss_components["tversky"] = loss_components["tversky"] / ds_weight_sum
-            loss_components["ce"] = loss_components["ce"] / ds_weight_sum
+            loss_components["focal"] = loss_components["focal"] / ds_weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
-            loss_components = {"tversky": loss_dict["tversky"], "ce": loss_dict["ce"]}
+            loss_components = {"tversky": loss_dict["tversky"], "focal": loss_dict["focal"]}
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
         self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/ce", loss_components["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/focal", loss_components["focal"], on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -382,7 +418,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_160_tversky03_rot90_{timestamp}"
+    run_name = f"segresnetds_160_tversky_focal_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -421,7 +457,7 @@ def main():
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
-        "loss": "TverskyLoss(α=0.3,β=0.7) + CE",
+        "loss": "TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)",
         "dsdepth": DSDEPTH,
         "init_filters": INIT_FILTERS,
     })
@@ -458,7 +494,14 @@ def main():
 
     print(f"Train: {len(dm.train_dataset)}, Val: {len(dm.val_dataset)}")
 
-    trainer.fit(model, dm)
+    # 断点续训
+    ckpt_path = RESUME_CKPT if (RESUME_CKPT and os.path.exists(RESUME_CKPT)) else None
+    if ckpt_path:
+        print(f"\nResuming from: {ckpt_path}")
+    else:
+        print("\nStarting fresh training")
+
+    trainer.fit(model, dm, ckpt_path=ckpt_path)
 
     print("\nTraining completed!")
     print(f"Checkpoints: ../logs/{run_name}/checkpoints/")

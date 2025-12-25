@@ -211,11 +211,11 @@ class VesuviusDataModule(pl.LightningDataModule):
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
-            # 遮挡
-            MT.RandCoarseDropoutd(
-                keys=["image"], holes=20, spatial_size=(24, 24, 24),
-                dropout_holes=True, fill_value=0, prob=0.5,
-            ),
+            # 遮挡 (暂时关闭)
+            # MT.RandCoarseDropoutd(
+            #     keys=["image"], holes=20, spatial_size=(24, 24, 24),
+            #     dropout_holes=True, fill_value=0, prob=0.5,
+            # ),
             # 强度变换
             MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),

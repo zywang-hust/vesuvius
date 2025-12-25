@@ -87,7 +87,7 @@ class VesuviusModule(pl.LightningModule):
                 raise ValueError(f"Invalid DS weights: {self.ds_weights} (sum={ds_weight_sum})")
 
             total_loss = 0
-            loss_components = {"tversky": 0, "ce": 0}
+            loss_components = {"tversky": 0, "focal": 0}
 
             for i, logits in enumerate(outputs):
                 if i == 0:
@@ -102,21 +102,21 @@ class VesuviusModule(pl.LightningModule):
                 loss_dict = self.loss_fn(logits, target, return_dict=True)
                 total_loss += self.ds_weights[i] * loss_dict["loss"]
                 loss_components["tversky"] += self.ds_weights[i] * loss_dict["tversky"]
-                loss_components["ce"] += self.ds_weights[i] * loss_dict["ce"]
+                loss_components["focal"] += self.ds_weights[i] * loss_dict["focal"]
 
             # Normalize so loss scale matches non-DS experiments
             loss_val = total_loss / ds_weight_sum
             loss_components["tversky"] = loss_components["tversky"] / ds_weight_sum
-            loss_components["ce"] = loss_components["ce"] / ds_weight_sum
+            loss_components["focal"] = loss_components["focal"] / ds_weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
-            loss_components = {"tversky": loss_dict["tversky"], "ce": loss_dict["ce"]}
+            loss_components = {"tversky": loss_dict["tversky"], "focal": loss_dict["focal"]}
 
         # 记录
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
         self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/ce", loss_components["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/focal", loss_components["focal"], on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -146,7 +146,7 @@ class VesuviusModule(pl.LightningModule):
         self.log("val/loss", loss_val, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
         self.log("val/dice_score", dice, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
         self.log("val/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/ce", loss_dict["ce"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log("val/focal", loss_dict["focal"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
         return {"val_loss": loss_val, "val_dice": dice}
 
@@ -207,7 +207,7 @@ model = VesuviusModule(
 
 # Run name
 timestamp = datetime.now().strftime("%m%d_%H%M")
-run_name = f"segresnetds_256_tversky03_rot90_{timestamp}"
+run_name = f"segresnetds_256_tversky_focal_{timestamp}"
 
 # WandB Logger
 wandb_logger = WandbLogger(
@@ -228,7 +228,7 @@ wandb_logger.experiment.config.update({
     "max_epochs": MAX_EPOCHS,
     "warmup_epochs": WARMUP_EPOCHS,
     "precision": "16-mixed",
-    "loss": "TverskyLoss(α=0.3,β=0.7) + CE",
+    "loss": "TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)",
     "dsdepth": 3,
 })
 
@@ -282,7 +282,7 @@ print(f"Model:       SegResNetDS (dsdepth=3)")
 print(f"Input:       {MODEL_INPUT_SIZE}³")
 print(f"Batch:       {BATCH_SIZE} x {ACCUMULATE} = {BATCH_SIZE * ACCUMULATE}")
 print(f"LR:          {LR}")
-print(f"Loss:        TverskyLoss(α=0.3,β=0.7) + CE")
+print(f"Loss:        TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)")
 print(f"Epochs:      {MAX_EPOCHS}")
 print(f"Train:       {len(dm.train_dataset)}")
 print(f"Val:         {len(dm.val_dataset)}")
