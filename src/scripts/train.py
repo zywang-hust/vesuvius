@@ -186,21 +186,24 @@ class VesuviusDataModule(pl.LightningDataModule):
 
     def _get_train_transforms(self):
         return MT.Compose([
+            # 几何变换
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            MT.RandRotated(
-                keys=["image", "label"],
-                range_x=0.52, range_y=0.52, range_z=0.52,
-                prob=0.5, keep_size=True,
-                mode=["bilinear", "nearest"],
-            ),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
+            # 遮挡
             MT.RandCoarseDropoutd(
                 keys=["image"], holes=20, spatial_size=(24, 24, 24),
                 dropout_holes=True, fill_value=0, prob=0.5,
             ),
+            # 强度变换
+            MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),  # 对比度 ±15%
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
+            # Clamp 到 [0,1] 保持与推理时输入分布一致
+            MT.Lambdad(keys=["image"], func=lambda x: torch.clamp(x, 0, 1)),
         ])
 
     def setup(self, stage=None):

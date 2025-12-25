@@ -177,8 +177,8 @@ class VesuviusDataModule(pl.LightningDataModule):
     关键特点:
     - custom_collate 返回 list
     - GPU 增强在 on_after_batch_transfer() 中逐样本处理
-    - 训练增强: Resize + RandFlip×3 + RandRotate + ShiftIntensity + GaussianNoise
-    - 验证增强: 只有 Resize
+    - 训练增强: RandFlip×3 + RandRotate90×3 + CoarseDropout + ScaleIntensity + ShiftIntensity + GaussianNoise
+    - 验证增强: 无
     - 数据划分: 按顺序划分 (前 80% train, 后 20% val)
     """
 
@@ -202,57 +202,26 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.val_transforms = self._get_val_transforms()
 
     def _get_train_transforms(self):
-        """训练增强 - 激进方案（大旋转 + 15% 遮挡，社区验证）"""
+        """训练增强 - 与 train.py 保持一致"""
         return MT.Compose([
-            # ========== 几何变换 (image, label 同步) ==========
-            MT.RandFlipd(
-                keys=["image", "label"],
-                prob=0.5,
-                spatial_axis=0,
-            ),
-            MT.RandFlipd(
-                keys=["image", "label"],
-                prob=0.5,
-                spatial_axis=1,
-            ),
-            MT.RandFlipd(
-                keys=["image", "label"],
-                prob=0.5,
-                spatial_axis=2,
-            ),
-            # 大范围旋转（社区推荐：提升旋转不变性）
-            MT.RandRotated(
-                keys=["image", "label"],
-                range_x=0.52,   # ±30° (π/6 rad)
-                range_y=0.52,
-                range_z=0.52,
-                prob=0.5,       # 提高到 50%
-                keep_size=True,
-                mode=["bilinear", "nearest"],
-            ),
-
-            # ========== 遮挡增强（只遮挡 image）==========
+            # 几何变换 (90°旋转无插值误差)
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
+            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
+            # 遮挡
             MT.RandCoarseDropoutd(
-                keys=["image"],           # 只遮挡输入，不遮挡标签
-                holes=20,                 # 更多更小的方块
-                spatial_size=(24, 24, 24), # 每块 24³，适配 160³ 输入 (~6.8% 遮挡)
-                dropout_holes=True,       # 动态数量 [1, 20]
-                fill_value=0,             # 黑色（模拟扫描空洞）
-                prob=0.5,                 # 50% 触发
+                keys=["image"], holes=20, spatial_size=(24, 24, 24),
+                dropout_holes=True, fill_value=0, prob=0.5,
             ),
-
-            # ========== 强度变换（只应用于 image）==========
-            MT.RandShiftIntensityd(
-                keys=["image"],
-                offsets=0.1,
-                prob=0.5,
-            ),
-            MT.RandGaussianNoised(
-                keys=["image"],
-                prob=0.3,
-                mean=0.0,
-                std=0.01,
-            ),
+            # 强度变换
+            MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),
+            MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
+            MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
+            # Clamp 到 [0,1] 保持与推理时输入分布一致
+            MT.Lambdad(keys=["image"], func=lambda x: torch.clamp(x, 0, 1)),
         ])
 
     def _get_val_transforms(self):
