@@ -49,7 +49,6 @@ EARLY_STOP_MIN_DELTA = 0.001
 # SegResNetDS 参数
 INIT_FILTERS = 32
 DSDEPTH = 3
-DROPOUT_PROB = 0.2
 DS_WEIGHTS = [1.0, 0.5, 0.25]  # Deep Supervision loss weights
 
 # 数据划分
@@ -264,7 +263,6 @@ class VesuviusModule(pl.LightningModule):
             out_channels=2,
             init_filters=INIT_FILTERS,
             dsdepth=DSDEPTH,
-            dropout_prob=DROPOUT_PROB,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
@@ -281,6 +279,10 @@ class VesuviusModule(pl.LightningModule):
 
         # Deep Supervision: outputs is list[3] at scales [160³, 80³, 40³]
         if isinstance(outputs, list):
+            ds_weight_sum = float(sum(self.ds_weights))
+            if ds_weight_sum <= 0:
+                raise ValueError(f"Invalid DS weights: {self.ds_weights} (sum={ds_weight_sum})")
+
             total_loss = 0
             loss_components = {"tversky": 0, "ce": 0}
 
@@ -301,7 +303,10 @@ class VesuviusModule(pl.LightningModule):
                 loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
                 loss_components["ce"] += loss_dict["ce"] * self.ds_weights[i]
 
-            loss_val = total_loss
+            # Normalize so loss scale matches non-DS experiments (avoids implicit LR/clip changes).
+            loss_val = total_loss / ds_weight_sum
+            loss_components["tversky"] = loss_components["tversky"] / ds_weight_sum
+            loss_components["ce"] = loss_components["ce"] / ds_weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
