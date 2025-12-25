@@ -1,85 +1,63 @@
 """
 Combined Loss
 
-TverskyLoss(α=0.5, β=0.5) + DiceCELoss
+TverskyLoss(α=0.3, β=0.7) + CrossEntropyLoss
 
-α=0.5, β=0.5 等价于标准 Dice Loss，平衡 FP/FN
+α=0.3, β=0.7 追求召回（penalize FN more），避免断裂
+手动实现以正确处理 ignore regions
 """
 
 import torch
 import torch.nn as nn
-from monai.losses import TverskyLoss, DiceCELoss
 
 
 class CombinedLoss(nn.Module):
-    """
-    组合 Loss: TverskyLoss(α=0.5, β=0.5) + DiceCELoss
+    """TverskyLoss(α=0.3, β=0.7) + CE - favor recall to avoid splits
+
+    Manual implementation to correctly handle ignore regions.
+    Previous bug: ignore regions (target=[0,0]) caused ALL predictions
+    to be counted as FP due to fp = pred * (1-target) = pred * [1,1]
     """
 
-    def __init__(self, ignore_index: int = 2):
+    def __init__(self, ignore_index: int = 2, alpha: float = 0.3, beta: float = 0.7):
         super().__init__()
         self.ignore_index = ignore_index
+        self.alpha = alpha  # FP weight (lower = tolerate false positives)
+        self.beta = beta    # FN weight (higher = penalize missing, favor recall)
+        self.smooth = 1e-5
 
-        self.tversky = TverskyLoss(
-            softmax=True,
-            to_onehot_y=False,
-            include_background=True,
-            alpha=0.5,  # FN 权重
-            beta=0.5,   # FP 权重
-        )
-
-        self.dice_ce = DiceCELoss(
-            softmax=True,
-            to_onehot_y=False,
-            include_background=True,
-        )
-
-    def forward(
-        self,
-        logits: torch.Tensor,
-        targets: torch.Tensor,
-        return_dict: bool = False,
-    ):
+    def forward(self, logits, targets, return_dict=False):
         """
         Args:
-            logits: (B, C=2, D, H, W) - 网络输出
-            targets: (B, 1, D, H, W) - 标签 (0/1/2)
-            return_dict: 是否返回 dict (用于 logging)
-
-        Returns:
-            如果 return_dict=False: total_loss (scalar)
-            如果 return_dict=True: dict with 'loss', 'tversky', 'dice_ce'
+            logits: (B, 2, D, H, W) - raw model output
+            targets: (B, 1, D, H, W) - values in {0, 1, 2}
         """
-        # 处理 ignore_index (class 2)
-        mask = (targets != self.ignore_index)
+        # Valid region mask (exclude ignore_index=2)
+        mask = (targets != self.ignore_index).float()  # (B, 1, D, H, W)
 
-        # 准备 targets - 替换 ignore_index 为 0
-        targets_sq = targets.squeeze(1)  # (B, D, H, W)
-        targets_clean = torch.where(
-            mask.squeeze(1),
-            targets_sq,
-            torch.tensor(0, device=targets.device, dtype=targets_sq.dtype)
+        # Foreground probability after softmax
+        probs = torch.softmax(logits, dim=1)
+        pred_fg = probs[:, 1:2]  # (B, 1, D, H, W)
+
+        # Ground truth foreground
+        target_fg = (targets == 1).float()  # (B, 1, D, H, W)
+
+        # ===== Tversky Loss (only on valid regions) =====
+        # Multiply by mask to exclude ignore regions from ALL terms
+        tp = (pred_fg * target_fg * mask).sum()
+        fp = (pred_fg * (1 - target_fg) * mask).sum()  # mask ensures ignore regions contribute 0
+        fn = ((1 - pred_fg) * target_fg * mask).sum()
+
+        tversky = 1.0 - (tp + self.smooth) / (tp + self.alpha * fp + self.beta * fn + self.smooth)
+
+        # ===== Cross Entropy Loss (with ignore_index) =====
+        # PyTorch CE natively supports ignore_index
+        ce = nn.functional.cross_entropy(
+            logits, targets.squeeze(1).long(), ignore_index=self.ignore_index
         )
 
-        # One-Hot Encoding: (B, D, H, W) -> (B, C=2, D, H, W)
-        targets_onehot = torch.nn.functional.one_hot(
-            targets_clean.long(),
-            num_classes=logits.shape[1]  # C=2
-        ).float()
-        targets_onehot = targets_onehot.permute(0, 4, 1, 2, 3)  # (B, C, D, H, W)
-
-        # Mask One-Hot Targets
-        targets_masked = targets_onehot * mask.float()
-
-        # 计算 Loss
-        loss_tversky = self.tversky(logits, targets_masked)
-        loss_dice_ce = self.dice_ce(logits, targets_masked)
-        total_loss = loss_tversky + loss_dice_ce
+        total_loss = tversky + ce
 
         if return_dict:
-            return {
-                "loss": total_loss,
-                "tversky": loss_tversky,
-                "dice_ce": loss_dice_ce,
-            }
+            return {"loss": total_loss, "tversky": tversky, "ce": ce}
         return total_loss
