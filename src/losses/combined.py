@@ -63,19 +63,15 @@ class CombinedLoss(nn.Module):
             tp + self.tversky_alpha * fp + self.tversky_beta * fn + self.smooth
         )
 
-        # ===== Focal Loss (with ignore handling) =====
+        # ===== Focal Loss (with ignore handling, memory-optimized) =====
         targets_sq = targets.squeeze(1)  # (B, D, H, W)
         valid_mask = (targets_sq != self.ignore_index)
 
         # Replace ignore with 0 (won't affect loss due to mask)
         targets_clean = torch.where(valid_mask, targets_sq, torch.zeros_like(targets_sq))
 
-        # One-hot encoding
-        targets_onehot = nn.functional.one_hot(targets_clean.long(), num_classes=2)
-        targets_onehot = targets_onehot.permute(0, 4, 1, 2, 3).float()  # (B, 2, D, H, W)
-
-        # p_t: probability of true class
-        p_t = (probs * targets_onehot).sum(dim=1)  # (B, D, H, W)
+        # p_t: probability of true class (use gather instead of one_hot for memory efficiency)
+        p_t = probs.gather(1, targets_clean.long().unsqueeze(1)).squeeze(1)  # (B, D, H, W)
 
         # Focal weight: (1 - p_t)^gamma
         focal_weight = (1 - p_t) ** self.focal_gamma
