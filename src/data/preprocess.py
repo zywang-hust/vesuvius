@@ -2,24 +2,26 @@
 """
 预处理数据到指定尺寸
 
-支持:
-- raw (tif) -> npy: 从原始 tif 文件生成
-- npy -> npy: 从已有 npy 文件 resize
+- 图像：anti-aliased resize（skimage 默认 sigma）
+- 标签：Block Average + 阈值 0.3（保持连通性，避免断裂）
 
 输出目录结构:
-  npy_256/
-    images/     # 256³ float32, shape (1, D, H, W)
-    labels/     # 256³ uint8, shape (1, D, H, W)
+  npy_160/
+    images/     # 160³ float16, shape (1, D, H, W)
+    labels/     # 160³ uint8, shape (1, D, H, W)
     train.csv
-
-优化:
-- 多进程并行 (默认 CPU 核数)
-- OMP_NUM_THREADS=1 避免 scipy zoom 内部多线程争用
-- maxtasksperchild=20 防止内存泄漏
 """
 
+# ==================== 硬编码配置 ====================
+DATA_DIR = "../data/raw"
+OUTPUT_DIR = "../data/npy_160"
+TARGET_SIZE = 160
+LABEL_THRESHOLD = 0.3  # Block Average 阈值，保持连通性
+OVERWRITE = True  # 重新生成
+# ====================================================
+
 import os
-import argparse
+import time
 from pathlib import Path
 import multiprocessing as mp
 
@@ -27,21 +29,19 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-# 必须在 import scipy 之前设置
+# 必须在 import scipy/skimage 之前设置，避免多线程争用
 os.environ['OMP_NUM_THREADS'] = '1'
 os.environ['MKL_NUM_THREADS'] = '1'
 os.environ['NUMEXPR_NUM_THREADS'] = '1'
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
-from scipy.ndimage import zoom
+from skimage.transform import resize
+from skimage.measure import block_reduce
 import tifffile
 
 
 def get_effective_cpu_count() -> int:
     """获取实际可用 CPU 核心数 (考虑 cgroup 限制)"""
-    import os
-
-    # 尝试读取 cgroup v2 限制
     try:
         with open('/sys/fs/cgroup/cpu.max', 'r') as f:
             line = f.read().strip()
@@ -52,7 +52,6 @@ def get_effective_cpu_count() -> int:
     except:
         pass
 
-    # 尝试读取 cgroup v1 限制
     try:
         with open('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 'r') as f:
             quota = int(f.read().strip())
@@ -63,12 +62,10 @@ def get_effective_cpu_count() -> int:
     except:
         pass
 
-    # 回退到 os.sched_getaffinity 或 cpu_count
     try:
         return len(os.sched_getaffinity(0))
     except:
-        import multiprocessing
-        return multiprocessing.cpu_count()
+        return mp.cpu_count()
 
 
 def worker_init():
@@ -78,127 +75,138 @@ def worker_init():
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 
-def resize_volume(vol: np.ndarray, target_size: tuple, order: int = 1) -> np.ndarray:
+def downsample_image(vol: np.ndarray, target_size: int) -> np.ndarray:
     """
-    Resize 3D volume to target size
+    图像下采样：统一用 anti-aliased resize
 
-    Args:
-        vol: 输入 3D 数组
-        target_size: 目标尺寸 (D, H, W)
-        order: 插值阶数 (0=nearest, 1=trilinear)
-
-    Returns:
-        resize 后的数组
+    skimage 默认 sigma = (s - 1) / 2，其中 s 为下采样倍率
     """
-    if vol.shape == target_size:
-        return vol
+    return resize(
+        vol,
+        (target_size, target_size, target_size),
+        order=1,              # trilinear
+        anti_aliasing=True,   # 高斯低通滤波
+        preserve_range=True,
+    ).astype(np.float32)
 
-    zoom_factors = tuple(t / s for t, s in zip(target_size, vol.shape))
-    return zoom(vol, zoom_factors, order=order)
+
+def downsample_label(label: np.ndarray, target_size: int, threshold: float = LABEL_THRESHOLD) -> np.ndarray:
+    """
+    标签下采样：Block Average + 阈值（保持连通性）
+
+    - 整数倍：block_reduce(np.mean) + threshold
+    - 非整数倍：anti-aliased resize + threshold
+    - 优先级：ignore (2) > foreground (1) > background (0)
+
+    阈值 0.3：只要 2³ 块中有 30%+ 的像素是该类别，就保留
+    相比 nearest (50%) 能更好保持细薄结构的连通性
+    """
+    orig_size = label.shape[0]
+
+    fg_mask = (label == 1).astype(np.float32)
+    ig_mask = (label == 2).astype(np.float32)
+
+    if orig_size % target_size == 0:
+        # 整数倍：Block Average
+        scale = orig_size // target_size
+        fg_soft = block_reduce(fg_mask, (scale, scale, scale), np.mean)
+        ig_soft = block_reduce(ig_mask, (scale, scale, scale), np.mean)
+    else:
+        # 非整数倍：anti-aliased resize
+        fg_soft = resize(fg_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
+        ig_soft = resize(ig_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
+
+    # 阈值化
+    fg_down = (fg_soft > threshold).astype(np.uint8)
+    ig_down = (ig_soft > threshold).astype(np.uint8)
+
+    # 合并：ignore 优先级最高
+    label_down = np.zeros_like(fg_down, dtype=np.uint8)
+    label_down[fg_down == 1] = 1
+    label_down[ig_down == 1] = 2  # ignore 覆盖 foreground
+
+    return label_down
 
 
 def process_single(args: tuple) -> tuple:
     """
     处理单个样本
 
-    支持两种输入格式:
-    - tif: 原始 uint8 [0, 255]，需要归一化
-    - npy: 已处理的 float32 [0, 1]
-
     Returns:
-        (vol_id, success, message)
+        (vol_id, success, message, time_elapsed)
     """
     vol_id, img_path, lbl_path, out_img, out_lbl, target_size = args
+
+    t0 = time.perf_counter()
 
     try:
         img_path = Path(img_path)
 
-        # 读取数据 (支持 tif 和 npy)
+        # 读取数据
+        t_read = time.perf_counter()
         if img_path.suffix == '.tif':
             image = tifffile.imread(img_path).astype(np.float32) / 255.0
             label = tifffile.imread(lbl_path).astype(np.uint8)
         else:
             image = np.load(img_path)
             label = np.load(lbl_path)
-            # 去掉 channel 维度
             if image.ndim == 4:
                 image = image[0]
             if label.ndim == 4:
                 label = label[0]
+        t_read = time.perf_counter() - t_read
 
         orig_shape = image.shape
 
-        # Resize
-        if image.shape != target_size:
-            image = resize_volume(image, target_size, order=1)  # trilinear
-            label = resize_volume(label.astype(np.float32), target_size, order=0)  # nearest
-            label = label.astype(np.uint8)
+        # 下采样
+        t_resize = time.perf_counter()
+        image = downsample_image(image, target_size)
+        label = downsample_label(label, target_size)
+        t_resize = time.perf_counter() - t_resize
 
         # 添加 channel 维度: (D, H, W) -> (1, D, H, W)
-        # 使用 float16 存储 (GPU 计算也是 float16，无精度损失)
         image = image[np.newaxis, ...].astype(np.float16)
         label = label[np.newaxis, ...].astype(np.uint8)
 
         # 保存
+        t_save = time.perf_counter()
         np.save(out_img, image)
         np.save(out_lbl, label)
+        t_save = time.perf_counter() - t_save
 
-        return (vol_id, True, f"{orig_shape} -> {target_size}")
+        t_total = time.perf_counter() - t0
+
+        msg = f"{orig_shape[0]}³→{target_size}³ | read:{t_read:.2f}s resize:{t_resize:.2f}s save:{t_save:.2f}s"
+        return (vol_id, True, msg, t_total)
 
     except Exception as e:
-        return (vol_id, False, str(e))
+        t_total = time.perf_counter() - t0
+        return (vol_id, False, str(e), t_total)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="预处理数据到指定尺寸 (支持 tif/npy 输入)",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-示例:
-  # 从 raw tif 生成 256³
-  python -m data.preprocess --size 256 --data_dir ../data/raw --output_dir ../data/npy_256
-
-  # 从已有 npy 生成 160³
-  python -m data.preprocess --size 160 --data_dir ../data/npy_256 --output_dir ../data/npy_160
-        """
-    )
-    parser.add_argument("--data_dir", type=str, default="../data/raw",
-                        help="输入目录 (raw 或 npy_xxx)")
-    parser.add_argument("--output_dir", type=str, default="../data/npy_256",
-                        help="输出目录")
-    parser.add_argument("--size", type=int, default=256,
-                        help="目标尺寸 (立方体边长)")
-    parser.add_argument("--num_workers", type=int, default=None,
-                        help="并行进程数 (默认: min(CPU数, 32))")
-    parser.add_argument("--overwrite", action="store_true",
-                        help="覆盖已存在的文件")
-    args = parser.parse_args()
-
-    data_dir = Path(args.data_dir)
-    output_dir = Path(args.output_dir)
-    target_size = (args.size, args.size, args.size)
+    data_dir = Path(DATA_DIR)
+    output_dir = Path(OUTPUT_DIR)
+    target_size = TARGET_SIZE
 
     # 创建输出目录
     (output_dir / "images").mkdir(parents=True, exist_ok=True)
     (output_dir / "labels").mkdir(parents=True, exist_ok=True)
 
-    num_workers = args.num_workers or get_effective_cpu_count()
+    num_workers = get_effective_cpu_count()
 
-    # 检测输入格式 (raw tif 或 npy)
+    # 检测输入格式
     if (data_dir / "train_images").exists():
-        # raw 格式: data_dir/train_images/*.tif, data_dir/train_labels/*.tif
         input_format = "tif"
         img_dir = data_dir / "train_images"
         lbl_dir = data_dir / "train_labels"
         ext = ".tif"
         csv_path = data_dir / "train.csv"
     elif (data_dir / "images").exists():
-        # npy 格式: data_dir/images/*.npy, data_dir/labels/*.npy
         input_format = "npy"
         img_dir = data_dir / "images"
         lbl_dir = data_dir / "labels"
         ext = ".npy"
-        # CSV 可能在 data_dir 或 raw 目录
         csv_path = data_dir / "train.csv"
         if not csv_path.exists():
             csv_path = data_dir.parent / "raw" / "train.csv"
@@ -233,7 +241,7 @@ def main():
             missing += 1
             continue
 
-        if out_img.exists() and out_lbl.exists() and not args.overwrite:
+        if out_img.exists() and out_lbl.exists() and not OVERWRITE:
             skipped += 1
             continue
 
@@ -245,38 +253,69 @@ def main():
         ))
 
     # 打印配置
-    print("=" * 60)
-    print(f"Preprocess to {args.size}³")
-    print("=" * 60)
-    print(f"Input:   {data_dir} ({input_format})")
-    print(f"Output:  {output_dir}")
-    print(f"Samples: {len(df)} total, {len(tasks)} to process")
-    print(f"         {skipped} skipped (exist), {missing} missing")
-    print(f"Workers: {num_workers}")
-    print("=" * 60)
+    print("=" * 70)
+    print(f"Preprocess to {target_size}³")
+    print("=" * 70)
+    print(f"Input:      {data_dir} ({input_format})")
+    print(f"Output:     {output_dir}")
+    print(f"Samples:    {len(df)} total, {len(tasks)} to process")
+    print(f"            {skipped} skipped (exist), {missing} missing")
+    print(f"Workers:    {num_workers}")
+    print(f"Image:      anti-aliased resize")
+    print(f"Label:      Block Average + threshold {LABEL_THRESHOLD}")
+    print("=" * 70)
 
     if not tasks:
         print("Nothing to do!")
         return
 
+    # Profiling 统计
+    times_by_size = {}  # {orig_size: [time1, time2, ...]}
+
     # 多进程处理
     success = 0
     failed = 0
+    total_time = 0
+
+    t_start = time.perf_counter()
 
     with mp.Pool(processes=num_workers, initializer=worker_init, maxtasksperchild=20) as pool:
         results = pool.imap_unordered(process_single, tasks, chunksize=1)
 
-        for vol_id, ok, msg in tqdm(results, total=len(tasks), desc="Processing"):
+        for vol_id, ok, msg, elapsed in tqdm(results, total=len(tasks), desc="Processing"):
             if ok:
                 success += 1
+                total_time += elapsed
+                # 解析原始尺寸
+                orig_size = int(msg.split("³")[0])
+                if orig_size not in times_by_size:
+                    times_by_size[orig_size] = []
+                times_by_size[orig_size].append(elapsed)
             else:
                 failed += 1
                 tqdm.write(f"FAILED {vol_id}: {msg}")
 
-    print("=" * 60)
-    print(f"Done! Success: {success}, Failed: {failed}")
+    wall_time = time.perf_counter() - t_start
+
+    # 打印结果
+    print("\n" + "=" * 70)
+    print("Profiling Summary")
+    print("=" * 70)
+
+    for orig_size in sorted(times_by_size.keys()):
+        times = times_by_size[orig_size]
+        avg_time = np.mean(times)
+        print(f"  {orig_size}³ → {target_size}³: {len(times):4d} samples, avg {avg_time:.2f}s/sample")
+
+    print("-" * 70)
+    print(f"  Total samples:     {success}")
+    print(f"  Failed:            {failed}")
+    print(f"  Wall time:         {wall_time:.1f}s ({wall_time/60:.1f}min)")
+    print(f"  Throughput:        {success/wall_time:.2f} samples/s")
+    print(f"  Avg per sample:    {total_time/success:.2f}s (CPU time)")
+    print(f"  Parallelism:       {total_time/wall_time:.1f}x")
+    print("=" * 70)
     print(f"Output: {output_dir}")
-    print("=" * 60)
 
 
 if __name__ == "__main__":
