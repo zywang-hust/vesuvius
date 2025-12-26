@@ -66,10 +66,7 @@ class VesuviusModule(pl.LightningModule):
             out_channels=2,
             init_filters=INIT_FILTERS,
             dropout_prob=DROPOUT_PROB,
-            blocks_down=(1, 2, 2, 4),
-            blocks_up=(1, 1, 1),
-            norm=("GROUP", {"num_groups": 8}),
-            act=("RELU", {"inplace": True}),
+            norm="batch",  # Batch Norm（省显存）
         )
         self.loss_fn = CombinedLoss(ignore_index=2)
 
@@ -201,7 +198,7 @@ wandb_logger.experiment.config.update({
     "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
     "init_filters": INIT_FILTERS,
     "dropout_prob": DROPOUT_PROB,
-    "norm": "Group Norm (8 groups)",
+    "norm": "Batch Norm",
 })
 
 # Trainer
@@ -257,7 +254,7 @@ print(f"LR:          {LR}")
 print(f"Loss:        TverskyLoss(α=0.5,β=0.5) + CE")
 print(f"Init Filters:{INIT_FILTERS}")
 print(f"Dropout:     {DROPOUT_PROB}")
-print(f"Norm:        Group Norm (8 groups)")
+print(f"Norm:        Batch Norm")
 print(f"Epochs:      {MAX_EPOCHS}")
 print(f"Train:       {len(dm.train_dataset)}")
 print(f"Val:         {len(dm.val_dataset)}")

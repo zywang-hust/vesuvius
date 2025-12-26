@@ -36,11 +36,11 @@ from data.dataset import split_sequential
 
 
 # ==================== 配置 ====================
-CHECKPOINT = "/root/lanyun-tmp/kaggle/src/logs/vesuvius_192_highrecall_1222_1525/checkpoints/epoch_175_dice_0.7460.ckpt"  # 训练后更新
-DATA_DIR = "/root/lanyun-tmp/kaggle/data/npy_192"  # 模型推理用 192³
-EVAL_SIZE = 160  # downsample 到 160³ 评估
-LABEL_DIR = "/root/lanyun-tmp/kaggle/data/npy_160"  # 用 160³ label
-THRESHOLD = 0.6
+CHECKPOINT = "/root/lanyun-tmp/kaggle/src/logs/segresnetds_160_tversky03_ce_1226_0334/checkpoints/epoch_192_dice_0.5667.ckpt"
+DATA_DIR = "/root/lanyun-tmp/kaggle/data/npy_160"  # SegResNetDS在160³训练
+EVAL_SIZE = 160  # 160³分辨率评估
+LABEL_DIR = "/root/lanyun-tmp/kaggle/data/npy_160"
+THRESHOLD = 0.5  # 评测threshold
 NUM_WORKERS = 8
 EDT_THREADS = 8
 # ==============================================
@@ -113,8 +113,8 @@ def main():
     print("Evaluation (Hybrid Acceleration)")
     print(f"{'='*60}")
     print(f"Checkpoint: {CHECKPOINT}")
-    print(f"Model Input: {DATA_DIR} (128³)")
-    print(f"Eval Size: {EVAL_SIZE}³ (upsample pred, use {LABEL_DIR} labels)")
+    print(f"Model Input: {DATA_DIR} (160³)")
+    print(f"Eval Size: {EVAL_SIZE}³")
     print(f"Threshold: {THRESHOLD}")
     print(f"Workers: {NUM_WORKERS}, EDT threads: {EDT_THREADS}")
 
@@ -139,16 +139,15 @@ def main():
     _, _, val_images, val_labels = split_sequential(DATA_DIR, val_ratio=0.2)
     print(f"Validation samples: {len(val_images)}")
 
-    # GPU 推理 + 上采样
-    print(f"\nInference (128³ → {EVAL_SIZE}³ upsample)...")
+    # GPU 推理
+    print(f"\nInference (160³)...")
     predictions = []
-    eval_size_3d = (EVAL_SIZE, EVAL_SIZE, EVAL_SIZE)
 
     with torch.no_grad():
         for img_path, _ in tqdm(zip(val_images, val_labels), total=len(val_images), desc="Inference"):
             vol_id = Path(img_path).stem
 
-            # 读取 128³ image 进行推理
+            # 读取 160³ image
             image = np.load(img_path).astype(np.float32)
             image_t = torch.from_numpy(image).unsqueeze(0).cuda()
 
@@ -156,9 +155,8 @@ def main():
             if isinstance(logits, list):
                 logits = logits[0]
 
-            # 上采样 logits 到评估尺寸
-            logits_up = F.interpolate(logits, size=eval_size_3d, mode='trilinear', align_corners=False)
-            prob = torch.softmax(logits_up, dim=1)[0, 1].cpu().numpy()
+            # 160³输入，直接计算prob（无需上采样）
+            prob = torch.softmax(logits, dim=1)[0, 1].cpu().numpy()
             pred_bin = (prob > THRESHOLD).astype(np.uint8)
 
             # 读取 160³ label

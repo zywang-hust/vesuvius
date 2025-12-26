@@ -2,7 +2,7 @@
 """
 本地训练脚本 - Vesuvius Challenge Surface Detection
 
-- Model: SegResNet (无Deep Supervision)
+- Model: SegResNetDS (Deep Supervision)
 - Input: 160³
 - Data: ../data/npy_160
 """
@@ -27,7 +27,7 @@ import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
 import monai.transforms as MT
-from monai.networks.nets import SegResNet
+from monai.networks.nets import SegResNetDS
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
@@ -35,7 +35,7 @@ from losses.combined import CombinedLoss
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "segresnet"
+MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 160
 MAX_EPOCHS = 200
 LEARNING_RATE = 1e-3
@@ -50,9 +50,11 @@ BATCH_SIZE = 3
 EARLY_STOP_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 0.001
 
-# SegResNet 参数
-INIT_FILTERS = 32  # 平衡性能和效率（默认8，32更强）
-DROPOUT_PROB = 0.2  # Regularization
+# SegResNetDS 参数
+INIT_FILTERS = 32
+DSDEPTH = 3
+DROPOUT_PROB = 0.2
+DS_WEIGHTS = [1.0, 0.5, 0.25]  # Deep Supervision loss weights
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -138,24 +140,21 @@ class VesuviusDataModule(pl.LightningDataModule):
 
     def _get_train_transforms(self):
         return MT.Compose([
-            # 几何变换
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
-            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
-            MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
-            # 遮挡 (暂时关闭)
-            # MT.RandCoarseDropoutd(
-            #     keys=["image"], holes=20, spatial_size=(24, 24, 24),
-            #     dropout_holes=True, fill_value=0, prob=0.5,
-            # ),
-            # 强度变换
-            MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),  # 对比度 ±15%
+            MT.RandRotated(
+                keys=["image", "label"],
+                range_x=0.52, range_y=0.52, range_z=0.52,
+                prob=0.5, keep_size=True,
+                mode=["bilinear", "nearest"],
+            ),
+            MT.RandCoarseDropoutd(
+                keys=["image"], holes=20, spatial_size=(24, 24, 24),
+                dropout_holes=True, fill_value=0, prob=0.5,
+            ),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-            # Clamp 到 [0,1] 保持与推理时输入分布一致
-            MT.Lambdad(keys=["image"], func=lambda x: torch.clamp(x, 0, 1)),
         ])
 
     def setup(self, stage=None):
@@ -204,25 +203,22 @@ class VesuviusDataModule(pl.LightningDataModule):
 
 # ==================== Model ====================
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNet (无DS)"""
+    """Lightning Module - SegResNetDS with Deep Supervision"""
 
     def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNet(
+        self.model = SegResNetDS(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
             init_filters=INIT_FILTERS,
-            dropout_prob=DROPOUT_PROB,
-            blocks_down=(1, 2, 2, 4),  # 默认配置
-            blocks_up=(1, 1, 1),
-            norm=("GROUP", {"num_groups": 8}),  # Group Norm适合小batch
-            act=("RELU", {"inplace": True}),
+            dsdepth=DSDEPTH,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
+        self.ds_weights = DS_WEIGHTS
 
     def forward(self, x):
         return self.model(x)
@@ -233,12 +229,37 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        loss_dict = self.loss_fn(outputs, labels, return_dict=True)
-        loss_val = loss_dict["loss"]
+        # Deep Supervision: outputs is list[3] at scales [160³, 80³, 40³]
+        if isinstance(outputs, list):
+            total_loss = 0
+            loss_components = {"tversky": 0, "ce": 0}
+
+            for i, logits in enumerate(outputs):
+                # Downsample labels to match scale
+                if i > 0:
+                    scale_factor = 1 / (2 ** i)
+                    labels_down = torch.nn.functional.interpolate(
+                        labels.float(), scale_factor=scale_factor, mode='nearest'
+                    ).long()
+                else:
+                    labels_down = labels
+
+                loss_dict = self.loss_fn(logits, labels_down, return_dict=True)
+                weighted_loss = loss_dict["loss"] * self.ds_weights[i]
+                total_loss += weighted_loss
+
+                loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
+                loss_components["ce"] += loss_dict["ce"] * self.ds_weights[i]
+
+            loss_val = total_loss
+        else:
+            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
+            loss_val = loss_dict["loss"]
+            loss_components = {"tversky": loss_dict["tversky"], "ce": loss_dict["ce"]}
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/ce", loss_dict["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/ce", loss_components["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -246,7 +267,13 @@ class VesuviusModule(pl.LightningModule):
         images, labels, frag_ids = batch
         batch_size = images.shape[0]
 
-        logits = self(images)
+        outputs = self(images)
+
+        # Use full-resolution output for metrics
+        if isinstance(outputs, list):
+            logits = outputs[0]
+        else:
+            logits = outputs
 
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
@@ -300,7 +327,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnet_f{INIT_FILTERS}_balanced_{timestamp}"
+    run_name = f"segresnetds_f{INIT_FILTERS}_balanced_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -332,7 +359,7 @@ def main():
         offline=False,
     )
     wandb_logger.experiment.config.update({
-        "model": "SegResNet",
+        "model": "SegResNetDS",
         "input_size": MODEL_INPUT_SIZE,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
@@ -341,8 +368,10 @@ def main():
         "precision": PRECISION,
         "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
         "init_filters": INIT_FILTERS,
+        "dsdepth": DSDEPTH,
         "dropout_prob": DROPOUT_PROB,
-        "norm": "Group Norm (8 groups)",
+        "ds_weights": DS_WEIGHTS,
+        "norm": "Batch Norm (default)",
     })
 
     trainer = pl.Trainer(
@@ -363,7 +392,7 @@ def main():
     torch.set_float32_matmul_precision('medium')
 
     print("\n" + "="*60)
-    print("Local Training - SegResNet 160³")
+    print("Local Training - SegResNetDS 160³")
     print("="*60)
     print(f"Model:       {MODEL_NAME}")
     print(f"Input:       {MODEL_INPUT_SIZE}³")
@@ -371,8 +400,10 @@ def main():
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
     print(f"Init Filters:{INIT_FILTERS}")
+    print(f"DS Depth:    {DSDEPTH}")
+    print(f"DS Weights:  {DS_WEIGHTS}")
     print(f"Dropout:     {DROPOUT_PROB}")
-    print(f"Norm:        Group Norm (8 groups)")
+    print(f"Loss:        Tversky(0.5,0.5) + CE")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")
 

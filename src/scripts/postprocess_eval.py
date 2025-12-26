@@ -32,10 +32,10 @@ from data.dataset import split_sequential
 
 
 # ==================== 配置 ====================
-CHECKPOINT = "/root/lanyun-tmp/kaggle/src/logs/segresnetds_160_ds3_lr1e3_1217_0149/checkpoints/epoch_170_dice_0.7556.ckpt"
+CHECKPOINT = "/root/lanyun-tmp/kaggle/src/logs/segresnetds_160_tversky03_ce_1226_0334/checkpoints/epoch_192_dice_0.5667.ckpt"
 DATA_DIR = "/root/lanyun-tmp/kaggle/data/npy_160"
 OUTPUT_DIR = Path("/root/lanyun-tmp/kaggle/outputs/postprocess_eval")
-THRESHOLD = 0.5
+THRESHOLD = 0.6
 NUM_WORKERS = 8
 EDT_THREADS = 10
 
@@ -45,12 +45,6 @@ POSTPROCESS_CONFIGS = [
     # 只移除小分量
     {"name": "rm_small_100", "min_size": 100, "opening_iter": 0},
     {"name": "rm_small_500", "min_size": 500, "opening_iter": 0},
-
-    # 只开运算
-    {"name": "opening_1", "min_size": 0, "opening_iter": 1},
-    # 组合
-    {"name": "combo_100_1", "min_size": 100, "opening_iter": 1},
-    {"name": "combo_500_1", "min_size": 500, "opening_iter": 1},
 ]
 # ==============================================
 
