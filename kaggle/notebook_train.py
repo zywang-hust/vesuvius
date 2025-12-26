@@ -3,7 +3,7 @@
 #
 # 使用方式:
 # 1. Dataset 1: vesuvius-scripts (GitHub 代码)
-# 2. Dataset 2: vesuvius-3d-npy256-fp16 (预处理数据)
+# 2. Dataset 2: vesuvius-3d-npy160-fp16 或 npy256-fp16 (预处理数据)
 # 3. 复制此代码到 Kaggle Notebook
 # ============================================================
 
@@ -21,8 +21,8 @@ from losses.combined import CombinedLoss
 # ============================================================
 # Cell 2: 配置
 # ============================================================
-DATA_DIR = "/kaggle/input/vesuvius-3d-npy256-fp16"
-MODEL_INPUT_SIZE = 256
+DATA_DIR = "/kaggle/input/vesuvius-3d-npy160-fp16"  # 或 npy256-fp16
+MODEL_INPUT_SIZE = 160  # 160 或 256
 BATCH_SIZE = 1
 ACCUMULATE = 4
 MAX_EPOCHS = 200
@@ -30,9 +30,9 @@ LR = 1e-3
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 
-# SwinUNETR 参数
-FEATURE_SIZE = 24
-USE_V2 = True
+# SegResNet 参数
+INIT_FILTERS = 32  # 平衡性能和效率
+DROPOUT_PROB = 0.2
 
 RESUME_CKPT = None  # 续训: "/kaggle/input/xxx/ckpt/last.ckpt"
 
@@ -52,7 +52,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, Learning
 from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
-from monai.networks.nets import SwinUNETR
+from monai.networks.nets import SegResNet
 
 
 class VesuviusModule(pl.LightningModule):
@@ -60,12 +60,16 @@ class VesuviusModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SwinUNETR(
+        self.model = SegResNet(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            feature_size=FEATURE_SIZE,
-            use_v2=USE_V2,
+            init_filters=INIT_FILTERS,
+            dropout_prob=DROPOUT_PROB,
+            blocks_down=(1, 2, 2, 4),
+            blocks_up=(1, 1, 1),
+            norm=("GROUP", {"num_groups": 8}),
+            act=("RELU", {"inplace": True}),
         )
         self.loss_fn = CombinedLoss(ignore_index=2)
 
@@ -153,7 +157,7 @@ import wandb
 if not WANDB_OFFLINE:
     from kaggle_secrets import UserSecretsClient
     secrets = UserSecretsClient()
-    wandb.login(key="")
+    wandb.login(key=secrets.get_secret("WANDB_API_KEY"))
 
 # DataModule
 dm = VesuviusDataModule(
@@ -173,7 +177,7 @@ model = VesuviusModule(
 
 # Run name
 timestamp = datetime.now().strftime("%m%d_%H%M")
-run_name = f"swinunetr_256_v2_tversky_ce_{timestamp}"
+run_name = f"kaggle_segresnet_f{INIT_FILTERS}_balanced_{timestamp}"
 
 # WandB Logger
 wandb_logger = WandbLogger(
@@ -184,7 +188,7 @@ wandb_logger = WandbLogger(
     offline=WANDB_OFFLINE,
 )
 wandb_logger.experiment.config.update({
-    "model": "SwinUNETR-v2",
+    "model": "SegResNet",
     "input_size": MODEL_INPUT_SIZE,
     "batch_size": BATCH_SIZE,
     "accumulate": ACCUMULATE,
@@ -194,9 +198,10 @@ wandb_logger.experiment.config.update({
     "max_epochs": MAX_EPOCHS,
     "warmup_epochs": WARMUP_EPOCHS,
     "precision": "16-mixed",
-    "loss": "TverskyLoss(α=0.3,β=0.7) + CE",
-    "feature_size": FEATURE_SIZE,
-    "use_v2": USE_V2,
+    "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
+    "init_filters": INIT_FILTERS,
+    "dropout_prob": DROPOUT_PROB,
+    "norm": "Group Norm (8 groups)",
 })
 
 # Trainer
@@ -243,15 +248,16 @@ else:
     print("Starting fresh training")
 
 print(f"\n{'='*60}")
-print(f"Kaggle Training - SwinUNETR-v2 {MODEL_INPUT_SIZE}³")
+print(f"Kaggle Training - SegResNet {MODEL_INPUT_SIZE}³")
 print(f"{'='*60}")
-print(f"Model:       SwinUNETR-v2")
+print(f"Model:       SegResNet")
 print(f"Input:       {MODEL_INPUT_SIZE}³")
 print(f"Batch:       {BATCH_SIZE} x {ACCUMULATE} = {BATCH_SIZE * ACCUMULATE}")
 print(f"LR:          {LR}")
-print(f"Loss:        TverskyLoss(α=0.3,β=0.7) + CE")
-print(f"Feature Size:{FEATURE_SIZE}")
-print(f"Use V2:      {USE_V2}")
+print(f"Loss:        TverskyLoss(α=0.5,β=0.5) + CE")
+print(f"Init Filters:{INIT_FILTERS}")
+print(f"Dropout:     {DROPOUT_PROB}")
+print(f"Norm:        Group Norm (8 groups)")
 print(f"Epochs:      {MAX_EPOCHS}")
 print(f"Train:       {len(dm.train_dataset)}")
 print(f"Val:         {len(dm.val_dataset)}")

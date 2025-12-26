@@ -1,9 +1,9 @@
 """
 Combined Loss
 
-TverskyLoss(α=0.3, β=0.7) + CrossEntropyLoss
+TverskyLoss(α=0.5, β=0.5) + CrossEntropyLoss
 
-α=0.3, β=0.7 追求召回（penalize FN more），避免断裂
+α=0.5, β=0.5 平衡precision和recall（等价于Dice Loss）
 手动实现以正确处理 ignore regions
 """
 
@@ -12,18 +12,18 @@ import torch.nn as nn
 
 
 class CombinedLoss(nn.Module):
-    """TverskyLoss(α=0.3, β=0.7) + CE - favor recall to avoid splits
+    """TverskyLoss(α=0.5, β=0.5) + CE - balanced precision/recall (Dice-like)
 
     Manual implementation to correctly handle ignore regions.
     Previous bug: ignore regions (target=[0,0]) caused ALL predictions
     to be counted as FP due to fp = pred * (1-target) = pred * [1,1]
     """
 
-    def __init__(self, ignore_index: int = 2, alpha: float = 0.3, beta: float = 0.7):
+    def __init__(self, ignore_index: int = 2, alpha: float = 0.5, beta: float = 0.5):
         super().__init__()
         self.ignore_index = ignore_index
-        self.alpha = alpha  # FP weight (lower = tolerate false positives)
-        self.beta = beta    # FN weight (higher = penalize missing, favor recall)
+        self.alpha = alpha  # FP weight (0.5 = balanced)
+        self.beta = beta    # FN weight (0.5 = balanced)
         self.smooth = 1e-5
 
     def forward(self, logits, targets, return_dict=False):
