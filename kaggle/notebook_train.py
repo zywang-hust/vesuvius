@@ -30,8 +30,9 @@ LR = 1e-3
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 
-# Deep Supervision
-DS_WEIGHTS = [1.0, 0.5, 0.25]
+# SwinUNETR 参数
+FEATURE_SIZE = 24
+USE_V2 = True
 
 RESUME_CKPT = None  # 续训: "/kaggle/input/xxx/ckpt/last.ckpt"
 
@@ -51,7 +52,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, Learning
 from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
-from monai.networks.nets import SegResNetDS
+from monai.networks.nets import SwinUNETR
 
 
 class VesuviusModule(pl.LightningModule):
@@ -59,17 +60,14 @@ class VesuviusModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNetDS(
+        self.model = SwinUNETR(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            init_filters=32,
-            blocks_down=(1, 2, 2, 4),
-            blocks_up=(1, 1, 1),
-            dsdepth=3,
+            feature_size=FEATURE_SIZE,
+            use_v2=USE_V2,
         )
         self.loss_fn = CombinedLoss(ignore_index=2)
-        self.ds_weights = DS_WEIGHTS
 
     def forward(self, x):
         return self.model(x)
@@ -80,43 +78,12 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision: 多尺度 loss
-        if isinstance(outputs, list):
-            ds_weight_sum = float(sum(self.ds_weights))
-            if ds_weight_sum <= 0:
-                raise ValueError(f"Invalid DS weights: {self.ds_weights} (sum={ds_weight_sum})")
+        loss_dict = self.loss_fn(outputs, labels, return_dict=True)
+        loss_val = loss_dict["loss"]
 
-            total_loss = 0
-            loss_components = {"tversky": 0, "focal": 0}
-
-            for i, logits in enumerate(outputs):
-                if i == 0:
-                    target = labels
-                else:
-                    scale = 2 ** i
-                    lbl = labels.float() if labels.dim() == 5 else labels.float().unsqueeze(1)
-                    target = torch.nn.functional.interpolate(
-                        lbl, scale_factor=1/scale, mode='nearest'
-                    ).long()
-
-                loss_dict = self.loss_fn(logits, target, return_dict=True)
-                total_loss += self.ds_weights[i] * loss_dict["loss"]
-                loss_components["tversky"] += self.ds_weights[i] * loss_dict["tversky"]
-                loss_components["focal"] += self.ds_weights[i] * loss_dict["focal"]
-
-            # Normalize so loss scale matches non-DS experiments
-            loss_val = total_loss / ds_weight_sum
-            loss_components["tversky"] = loss_components["tversky"] / ds_weight_sum
-            loss_components["focal"] = loss_components["focal"] / ds_weight_sum
-        else:
-            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
-            loss_val = loss_dict["loss"]
-            loss_components = {"tversky": loss_dict["tversky"], "focal": loss_dict["focal"]}
-
-        # 记录
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/focal", loss_components["focal"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/ce", loss_dict["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -124,8 +91,7 @@ class VesuviusModule(pl.LightningModule):
         images, labels, _ = batch
         batch_size = images.shape[0]
 
-        outputs = self(images)
-        logits = outputs[0] if isinstance(outputs, list) else outputs
+        logits = self(images)
 
         # Loss
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
@@ -146,7 +112,7 @@ class VesuviusModule(pl.LightningModule):
         self.log("val/loss", loss_val, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
         self.log("val/dice_score", dice, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
         self.log("val/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/focal", loss_dict["focal"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log("val/ce", loss_dict["ce"], on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
         return {"val_loss": loss_val, "val_dice": dice}
 
@@ -207,7 +173,7 @@ model = VesuviusModule(
 
 # Run name
 timestamp = datetime.now().strftime("%m%d_%H%M")
-run_name = f"segresnetds_256_tversky_focal_{timestamp}"
+run_name = f"swinunetr_256_v2_tversky_ce_{timestamp}"
 
 # WandB Logger
 wandb_logger = WandbLogger(
@@ -218,7 +184,7 @@ wandb_logger = WandbLogger(
     offline=WANDB_OFFLINE,
 )
 wandb_logger.experiment.config.update({
-    "model": "SegResNetDS",
+    "model": "SwinUNETR-v2",
     "input_size": MODEL_INPUT_SIZE,
     "batch_size": BATCH_SIZE,
     "accumulate": ACCUMULATE,
@@ -228,8 +194,9 @@ wandb_logger.experiment.config.update({
     "max_epochs": MAX_EPOCHS,
     "warmup_epochs": WARMUP_EPOCHS,
     "precision": "16-mixed",
-    "loss": "TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)",
-    "dsdepth": 3,
+    "loss": "TverskyLoss(α=0.3,β=0.7) + CE",
+    "feature_size": FEATURE_SIZE,
+    "use_v2": USE_V2,
 })
 
 # Trainer
@@ -276,13 +243,15 @@ else:
     print("Starting fresh training")
 
 print(f"\n{'='*60}")
-print(f"Kaggle Training - SegResNetDS {MODEL_INPUT_SIZE}³")
+print(f"Kaggle Training - SwinUNETR-v2 {MODEL_INPUT_SIZE}³")
 print(f"{'='*60}")
-print(f"Model:       SegResNetDS (dsdepth=3)")
+print(f"Model:       SwinUNETR-v2")
 print(f"Input:       {MODEL_INPUT_SIZE}³")
 print(f"Batch:       {BATCH_SIZE} x {ACCUMULATE} = {BATCH_SIZE * ACCUMULATE}")
 print(f"LR:          {LR}")
-print(f"Loss:        TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)")
+print(f"Loss:        TverskyLoss(α=0.3,β=0.7) + CE")
+print(f"Feature Size:{FEATURE_SIZE}")
+print(f"Use V2:      {USE_V2}")
 print(f"Epochs:      {MAX_EPOCHS}")
 print(f"Train:       {len(dm.train_dataset)}")
 print(f"Val:         {len(dm.val_dataset)}")
