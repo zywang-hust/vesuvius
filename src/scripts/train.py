@@ -27,7 +27,7 @@ import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
 import monai.transforms as MT
-from monai.networks.nets import SegResNetDS
+from monai.networks.nets import SwinUNETR
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
@@ -35,7 +35,7 @@ from losses.combined import CombinedLoss
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "segresnetds"
+MODEL_NAME = "swinunetr"
 MODEL_INPUT_SIZE = 160
 MAX_EPOCHS = 200
 LEARNING_RATE = 1e-3
@@ -50,16 +50,15 @@ BATCH_SIZE = 3
 EARLY_STOP_PATIENCE = 20
 EARLY_STOP_MIN_DELTA = 0.001
 
-# SegResNetDS 参数
-INIT_FILTERS = 32
-DSDEPTH = 3
-DS_WEIGHTS = [1.0, 0.5, 0.25]  # Deep Supervision loss weights
+# SwinUNETR 参数
+FEATURE_SIZE = 24  # 默认
+USE_V2 = True
 
 # 数据划分
 VAL_RATIO = 0.2
 
 # 断点续训
-RESUME_CKPT = None  # 新 loss，从头训练
+RESUME_CKPT = None  # 从头训练
 
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
@@ -205,22 +204,21 @@ class VesuviusDataModule(pl.LightningDataModule):
 
 # ==================== Model ====================
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNetDS with Deep Supervision"""
+    """Lightning Module - SwinUNETR (v2)"""
 
     def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNetDS(
+        self.model = SwinUNETR(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            init_filters=INIT_FILTERS,
-            dsdepth=DSDEPTH,
+            feature_size=FEATURE_SIZE,
+            use_v2=USE_V2,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
-        self.ds_weights = DS_WEIGHTS
 
     def forward(self, x):
         return self.model(x)
@@ -231,44 +229,12 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision: outputs is list[3] at scales [160³, 80³, 40³]
-        if isinstance(outputs, list):
-            ds_weight_sum = float(sum(self.ds_weights))
-            if ds_weight_sum <= 0:
-                raise ValueError(f"Invalid DS weights: {self.ds_weights} (sum={ds_weight_sum})")
-
-            total_loss = 0
-            loss_components = {"tversky": 0, "focal": 0}
-
-            for i, logits in enumerate(outputs):
-                # Downsample labels to match scale
-                if i > 0:
-                    scale_factor = 1 / (2 ** i)
-                    labels_down = torch.nn.functional.interpolate(
-                        labels.float(), scale_factor=scale_factor, mode='nearest'
-                    ).long()
-                else:
-                    labels_down = labels
-
-                loss_dict = self.loss_fn(logits, labels_down, return_dict=True)
-                weighted_loss = loss_dict["loss"] * self.ds_weights[i]
-                total_loss += weighted_loss
-
-                loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
-                loss_components["focal"] += loss_dict["focal"] * self.ds_weights[i]
-
-            # Normalize so loss scale matches non-DS experiments (avoids implicit LR/clip changes).
-            loss_val = total_loss / ds_weight_sum
-            loss_components["tversky"] = loss_components["tversky"] / ds_weight_sum
-            loss_components["focal"] = loss_components["focal"] / ds_weight_sum
-        else:
-            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
-            loss_val = loss_dict["loss"]
-            loss_components = {"tversky": loss_dict["tversky"], "focal": loss_dict["focal"]}
+        loss_dict = self.loss_fn(outputs, labels, return_dict=True)
+        loss_val = loss_dict["loss"]
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/focal", loss_components["focal"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/tversky", loss_dict["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/ce", loss_dict["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -276,13 +242,7 @@ class VesuviusModule(pl.LightningModule):
         images, labels, frag_ids = batch
         batch_size = images.shape[0]
 
-        outputs = self(images)
-
-        # Use full-resolution output for metrics
-        if isinstance(outputs, list):
-            logits = outputs[0]
-        else:
-            logits = outputs
+        logits = self(images)
 
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
@@ -336,7 +296,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_160_tversky_focal_{timestamp}"
+    run_name = f"swinunetr_160_v2_tversky_ce_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -368,16 +328,16 @@ def main():
         offline=False,
     )
     wandb_logger.experiment.config.update({
-        "model": MODEL_NAME,
+        "model": "SwinUNETR-v2",
         "input_size": MODEL_INPUT_SIZE,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
-        "loss": "TverskyLoss(α=0.3,β=0.7) + FocalLoss(γ=2,α=0.75)",
-        "dsdepth": DSDEPTH,
-        "init_filters": INIT_FILTERS,
+        "loss": "TverskyLoss(α=0.3,β=0.7) + CE",
+        "feature_size": FEATURE_SIZE,
+        "use_v2": USE_V2,
     })
 
     trainer = pl.Trainer(
@@ -398,15 +358,15 @@ def main():
     torch.set_float32_matmul_precision('medium')
 
     print("\n" + "="*60)
-    print("Local Training - SegResNetDS 160³")
+    print("Local Training - SwinUNETR-v2 160³")
     print("="*60)
     print(f"Model:       {MODEL_NAME}")
     print(f"Input:       {MODEL_INPUT_SIZE}³")
     print(f"Batch:       {BATCH_SIZE}")
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
-    print(f"DS Depth:    {DSDEPTH}")
-    print(f"Init Filters:{INIT_FILTERS}")
+    print(f"Feature Size:{FEATURE_SIZE}")
+    print(f"Use V2:      {USE_V2}")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")
 
