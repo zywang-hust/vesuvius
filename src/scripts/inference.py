@@ -34,10 +34,10 @@ USE_KAGGLE = True              # True=Kaggle环境, False=本地
 USE_TRAIN_FOR_TEST = False    # True=用train测试(多样本), False=用test提交
 USE_DUAL_GPU = True            # True=双GPU并行, False=单GPU
 
-# ==================== 后处理 (默认开启) ====================
+# ==================== 后处理 (默认关闭) ====================
 # 与 src/scripts/postprocess_eval.py 的 rm_small_100 对齐：
 # 在阈值二值化后、resize 回原始尺寸前，移除体素数 < min_size 的 26-连通分量。
-POSTPROCESS_RM_SMALL = True
+POSTPROCESS_RM_SMALL = False
 POSTPROCESS_MIN_SIZE = 100
 # ==========================================================
 
@@ -74,7 +74,7 @@ else:
 MODEL_INPUT_SIZE = (160, 160, 160)
 TTA_ENABLED = True
 TTA_BATCH_SIZE = 8
-THRESHOLD = 0.7
+THRESHOLD = 0.5
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # ================================================
 
@@ -253,12 +253,14 @@ def inference_single(
         pred_small_np = remove_small_components(pred_small_np, POSTPROCESS_MIN_SIZE)
         pred_small = torch.from_numpy(pred_small_np).to(device=device).byte()
 
-    # 6. Resize 回原始尺寸 (nearest)
+    # 6. Resize 回原始尺寸 (trilinear)
     pred = F.interpolate(
         pred_small.unsqueeze(0).unsqueeze(0).float(),
         size=original_shape,
-        mode='nearest',
-    ).squeeze(0).squeeze(0).byte().cpu().numpy()
+        mode='trilinear',
+        align_corners=False,
+    ).squeeze(0).squeeze(0)
+    pred = (pred > 0.5).byte().cpu().numpy()  # 重新二值化
 
     return pred
 

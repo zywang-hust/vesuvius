@@ -1,5 +1,5 @@
 # ============================================================
-# Kaggle Notebook 训练代码
+# Kaggle Notebook 训练代码 - MedNeXt-B
 #
 # 使用方式:
 # 1. Dataset 1: vesuvius-scripts (GitHub 代码)
@@ -23,17 +23,20 @@ from losses.combined import CombinedLoss
 # ============================================================
 DATA_DIR = "/kaggle/input/vesuvius-1603/npy_160"
 MODEL_INPUT_SIZE = 160
-BATCH_SIZE = 3
-ACCUMULATE = 12
-MAX_EPOCHS = 300  # Kaggle延长训练（本地200）
+BATCH_SIZE = 1
+ACCUMULATE = 36  # batch=1, 保持 effective=36
+MAX_EPOCHS = 300
 LR = 1e-3
 WEIGHT_DECAY = 1e-4
-WARMUP_EPOCHS = 15  # 适度增加（本地10）
+WARMUP_EPOCHS = 15
 
-# SegResNetDS 参数（和本地train.py一致）
-INIT_FILTERS = 32
-DSDEPTH = 3
-DS_WEIGHTS = [1.0, 0.5, 0.25]
+# MedNeXt 参数
+MEDNEXT_VARIANT = "B"  # S, B, M, L
+MEDNEXT_KERNEL_SIZE = 7  # 大卷积核
+MEDNEXT_DEEP_SUPERVISION = True
+# MedNeXt 输出5个尺度: 160³, 80³, 40³, 20³, 10³
+# 只监督前3层，20³/10³ 下采样过度，标签质量差
+DS_WEIGHTS = [1.0, 0.5, 0.25, 0, 0]
 
 RESUME_CKPT = None  # 续训: "/kaggle/input/xxx/ckpt/last.ckpt"
 
@@ -43,7 +46,7 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 WANDB_OFFLINE = False  # True: 离线模式
 
 # ============================================================
-# Cell 3: 模型（和本地train.py一致）
+# Cell 3: 模型 - MedNeXt-B
 # ============================================================
 import os
 import torch
@@ -53,22 +56,23 @@ from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, Learning
 from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
-from monai.networks.nets import SegResNetDS
+from monai.networks.nets.mednext import create_mednext
 
 
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNetDS with Deep Supervision"""
+    """Lightning Module - MedNeXt with Deep Supervision"""
 
     def __init__(self, lr=LR, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNetDS(
+        self.model = create_mednext(
+            variant=MEDNEXT_VARIANT,
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            init_filters=INIT_FILTERS,
-            dsdepth=DSDEPTH,
+            kernel_size=MEDNEXT_KERNEL_SIZE,
+            deep_supervision=MEDNEXT_DEEP_SUPERVISION,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
@@ -83,8 +87,8 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision: outputs is list[3] at scales [160³, 80³, 40³]
-        if isinstance(outputs, list):
+        # Deep Supervision: MedNeXt returns tuple of 5 scales [160³, 80³, 40³, 20³, 10³]
+        if isinstance(outputs, (list, tuple)) and len(outputs) > 1:
             total_loss = 0
             loss_components = {"tversky": 0, "ce": 0}
 
@@ -99,11 +103,12 @@ class VesuviusModule(pl.LightningModule):
                     labels_down = labels
 
                 loss_dict = self.loss_fn(logits, labels_down, return_dict=True)
-                weighted_loss = loss_dict["loss"] * self.ds_weights[i]
+                weight = self.ds_weights[i] if i < len(self.ds_weights) else 0.0
+                weighted_loss = loss_dict["loss"] * weight
                 total_loss += weighted_loss
 
-                loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
-                loss_components["ce"] += loss_dict["ce"] * self.ds_weights[i]
+                loss_components["tversky"] += loss_dict["tversky"] * weight
+                loss_components["ce"] += loss_dict["ce"] * weight
 
             loss_val = total_loss
         else:
@@ -123,8 +128,8 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Use full-resolution output for metrics
-        if isinstance(outputs, list):
+        # MedNeXt in eval mode returns single tensor (no DS)
+        if isinstance(outputs, (list, tuple)):
             logits = outputs[0]
         else:
             logits = outputs
@@ -192,7 +197,8 @@ model = VesuviusModule(
 
 # Run name
 timestamp = datetime.now().strftime("%m%d_%H%M")
-run_name = f"kaggle_segresnetds_f{INIT_FILTERS}_balanced_{timestamp}"
+effective_ds = sum(1 for w in DS_WEIGHTS if w > 0)
+run_name = f"kaggle_mednext_{MEDNEXT_VARIANT.lower()}_k{MEDNEXT_KERNEL_SIZE}_ds{effective_ds}_{timestamp}"
 
 # WandB Logger
 wandb_logger = WandbLogger(
@@ -203,7 +209,7 @@ wandb_logger = WandbLogger(
     offline=WANDB_OFFLINE,
 )
 wandb_logger.experiment.config.update({
-    "model": "SegResNetDS",
+    "model": f"MedNeXt-{MEDNEXT_VARIANT}",
     "input_size": MODEL_INPUT_SIZE,
     "batch_size": BATCH_SIZE,
     "accumulate": ACCUMULATE,
@@ -214,10 +220,12 @@ wandb_logger.experiment.config.update({
     "warmup_epochs": WARMUP_EPOCHS,
     "precision": "16-mixed",
     "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
-    "init_filters": INIT_FILTERS,
-    "dsdepth": DSDEPTH,
+    "mednext_variant": MEDNEXT_VARIANT,
+    "mednext_kernel_size": MEDNEXT_KERNEL_SIZE,
+    "deep_supervision": MEDNEXT_DEEP_SUPERVISION,
     "ds_weights": DS_WEIGHTS,
-    "norm": "Batch Norm (default)",
+    "effective_ds_layers": effective_ds,
+    "norm": "Group Norm",
 })
 
 # Trainer
@@ -242,7 +250,7 @@ trainer = pl.Trainer(
         EarlyStopping(
             monitor="val/dice_score",
             mode="max",
-            patience=30,  # 适度增加（本地20 → 30）
+            patience=30,
             min_delta=0.001,
             verbose=True,
         ),
@@ -264,15 +272,15 @@ else:
     print("Starting fresh training")
 
 print(f"\n{'='*60}")
-print(f"Kaggle Training - SegResNetDS {MODEL_INPUT_SIZE}³")
+print(f"Kaggle Training - MedNeXt-{MEDNEXT_VARIANT} {MODEL_INPUT_SIZE}³")
 print(f"{'='*60}")
-print(f"Model:       SegResNetDS")
+print(f"Model:       MedNeXt-{MEDNEXT_VARIANT}")
+print(f"Kernel:      {MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}")
 print(f"Input:       {MODEL_INPUT_SIZE}³")
 print(f"Batch:       {BATCH_SIZE} x {ACCUMULATE} = {BATCH_SIZE * ACCUMULATE}")
 print(f"LR:          {LR}")
 print(f"Loss:        Tversky(0.5,0.5) + CE")
-print(f"Init Filters:{INIT_FILTERS}")
-print(f"DS Depth:    {DSDEPTH}")
+print(f"DS Layers:   {effective_ds} (of 5)")
 print(f"DS Weights:  {DS_WEIGHTS}")
 print(f"Epochs:      {MAX_EPOCHS}")
 print(f"Warmup:      {WARMUP_EPOCHS}")

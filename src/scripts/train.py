@@ -27,7 +27,7 @@ import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
 import monai.transforms as MT
-from monai.networks.nets import SegResNetDS
+from monai.networks.nets.mednext import create_mednext
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
@@ -35,26 +35,28 @@ from losses.combined import CombinedLoss
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "segresnetds"
+MODEL_NAME = "mednext_b"
 MODEL_INPUT_SIZE = 160
-MAX_EPOCHS = 200
+MAX_EPOCHS = 300
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 10
-ACCUMULATE_GRAD_BATCHES = 12
-BATCH_SIZE = 3
+WARMUP_EPOCHS = 15
+ACCUMULATE_GRAD_BATCHES = 36  # batch=1, 保持 effective=36
+BATCH_SIZE = 1
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 20
+EARLY_STOP_PATIENCE = 30
 EARLY_STOP_MIN_DELTA = 0.001
 
-# SegResNetDS 参数
-INIT_FILTERS = 32
-DSDEPTH = 3
-DROPOUT_PROB = 0.2
-DS_WEIGHTS = [1.0, 0.5, 0.25]  # Deep Supervision loss weights
+# MedNeXt 参数
+MEDNEXT_VARIANT = "B"  # S, B, M, L
+MEDNEXT_KERNEL_SIZE = 7  # 大卷积核
+MEDNEXT_DEEP_SUPERVISION = True
+# MedNeXt 输出5个尺度: 160³, 80³, 40³, 20³, 10³
+# 只监督前3层，20³/10³ 下采样过度，标签质量差
+DS_WEIGHTS = [1.0, 0.5, 0.25, 0, 0]
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -64,7 +66,7 @@ RESUME_CKPT = None  # 从头训练
 
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
-DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160")
+DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest")
 NUM_WORKERS = 8
 
 # WandB
@@ -203,18 +205,19 @@ class VesuviusDataModule(pl.LightningDataModule):
 
 # ==================== Model ====================
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNetDS with Deep Supervision"""
+    """Lightning Module - MedNeXt with Deep Supervision"""
 
     def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNetDS(
+        self.model = create_mednext(
+            variant=MEDNEXT_VARIANT,
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            init_filters=INIT_FILTERS,
-            dsdepth=DSDEPTH,
+            kernel_size=MEDNEXT_KERNEL_SIZE,
+            deep_supervision=MEDNEXT_DEEP_SUPERVISION,
         )
 
         self.loss_fn = CombinedLoss(ignore_index=2)
@@ -229,8 +232,8 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision: outputs is list[3] at scales [160³, 80³, 40³]
-        if isinstance(outputs, list):
+        # Deep Supervision: MedNeXt returns tuple of 5 scales [160³, 80³, 40³, 20³, 10³]
+        if isinstance(outputs, (list, tuple)) and len(outputs) > 1:
             total_loss = 0
             loss_components = {"tversky": 0, "ce": 0}
 
@@ -245,11 +248,12 @@ class VesuviusModule(pl.LightningModule):
                     labels_down = labels
 
                 loss_dict = self.loss_fn(logits, labels_down, return_dict=True)
-                weighted_loss = loss_dict["loss"] * self.ds_weights[i]
+                weight = self.ds_weights[i] if i < len(self.ds_weights) else 0.0
+                weighted_loss = loss_dict["loss"] * weight
                 total_loss += weighted_loss
 
-                loss_components["tversky"] += loss_dict["tversky"] * self.ds_weights[i]
-                loss_components["ce"] += loss_dict["ce"] * self.ds_weights[i]
+                loss_components["tversky"] += loss_dict["tversky"] * weight
+                loss_components["ce"] += loss_dict["ce"] * weight
 
             loss_val = total_loss
         else:
@@ -269,8 +273,8 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Use full-resolution output for metrics
-        if isinstance(outputs, list):
+        # MedNeXt in eval mode returns single tensor (no DS)
+        if isinstance(outputs, (list, tuple)):
             logits = outputs[0]
         else:
             logits = outputs
@@ -327,7 +331,9 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_f{INIT_FILTERS}_balanced_{timestamp}"
+    # 统计有效 DS 层数
+    effective_ds = sum(1 for w in DS_WEIGHTS if w > 0)
+    run_name = f"mednext_{MEDNEXT_VARIANT.lower()}_k{MEDNEXT_KERNEL_SIZE}_ds{effective_ds}_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -359,7 +365,7 @@ def main():
         offline=False,
     )
     wandb_logger.experiment.config.update({
-        "model": "SegResNetDS",
+        "model": f"MedNeXt-{MEDNEXT_VARIANT}",
         "input_size": MODEL_INPUT_SIZE,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
@@ -367,11 +373,10 @@ def main():
         "lr": LEARNING_RATE,
         "precision": PRECISION,
         "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
-        "init_filters": INIT_FILTERS,
-        "dsdepth": DSDEPTH,
-        "dropout_prob": DROPOUT_PROB,
+        "mednext_variant": MEDNEXT_VARIANT,
+        "mednext_kernel_size": MEDNEXT_KERNEL_SIZE,
+        "deep_supervision": MEDNEXT_DEEP_SUPERVISION,
         "ds_weights": DS_WEIGHTS,
-        "norm": "Batch Norm (default)",
     })
 
     trainer = pl.Trainer(
@@ -392,17 +397,16 @@ def main():
     torch.set_float32_matmul_precision('medium')
 
     print("\n" + "="*60)
-    print("Local Training - SegResNetDS 160³")
+    print(f"Local Training - MedNeXt-{MEDNEXT_VARIANT} 160³")
     print("="*60)
     print(f"Model:       {MODEL_NAME}")
+    print(f"Variant:     {MEDNEXT_VARIANT}")
+    print(f"Kernel:      {MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}")
     print(f"Input:       {MODEL_INPUT_SIZE}³")
     print(f"Batch:       {BATCH_SIZE}")
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
-    print(f"Init Filters:{INIT_FILTERS}")
-    print(f"DS Depth:    {DSDEPTH}")
     print(f"DS Weights:  {DS_WEIGHTS}")
-    print(f"Dropout:     {DROPOUT_PROB}")
     print(f"Loss:        Tversky(0.5,0.5) + CE")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")

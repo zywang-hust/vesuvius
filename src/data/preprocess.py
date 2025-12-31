@@ -14,9 +14,10 @@
 
 # ==================== 硬编码配置 ====================
 DATA_DIR = "../data/raw"
-OUTPUT_DIR = "../data/npy_160"
+OUTPUT_DIR = "../data/npy_160_nearest"
 TARGET_SIZE = 160
-LABEL_THRESHOLD = 0.3  # Block Average 阈值，保持连通性
+LABEL_METHOD = "nearest"  # "nearest" or "block_avg"
+LABEL_THRESHOLD = 0.3  # Block Average 阈值（仅block_avg模式使用）
 OVERWRITE = True  # 重新生成
 # ====================================================
 
@@ -77,53 +78,52 @@ def worker_init():
 
 def downsample_image(vol: np.ndarray, target_size: int) -> np.ndarray:
     """
-    图像下采样：统一用 anti-aliased resize
+    图像下采样：cubic spline (order=3)
 
-    skimage 默认 sigma = (s - 1) / 2，其中 s 为下采样倍率
+    nnUNet标准做法，保留边缘细节
     """
-    return resize(
-        vol,
-        (target_size, target_size, target_size),
-        order=1,              # trilinear
-        anti_aliasing=True,   # 高斯低通滤波
-        preserve_range=True,
-    ).astype(np.float32)
+    from scipy.ndimage import zoom
+    scale = target_size / vol.shape[0]
+    return zoom(vol, scale, order=3).astype(np.float32)
 
 
-def downsample_label(label: np.ndarray, target_size: int, threshold: float = LABEL_THRESHOLD) -> np.ndarray:
+def downsample_label(label: np.ndarray, target_size: int, method: str = LABEL_METHOD, threshold: float = LABEL_THRESHOLD) -> np.ndarray:
     """
-    标签下采样：Block Average + 阈值（保持连通性）
+    标签下采样
 
-    - 整数倍：block_reduce(np.mean) + threshold
-    - 非整数倍：anti-aliased resize + threshold
-    - 优先级：ignore (2) > foreground (1) > background (0)
-
-    阈值 0.3：只要 2³ 块中有 30%+ 的像素是该类别，就保留
-    相比 nearest (50%) 能更好保持细薄结构的连通性
+    method="nearest": 直接nearest插值（标准做法）
+    method="block_avg": Block Average + 阈值（保持连通性）
     """
+    if method == "nearest":
+        # Nearest插值（标准做法）
+        return resize(
+            label,
+            (target_size, target_size, target_size),
+            order=0,  # nearest
+            anti_aliasing=False,
+            preserve_range=True,
+        ).astype(np.uint8)
+
+    # Block Average + 阈值
     orig_size = label.shape[0]
 
     fg_mask = (label == 1).astype(np.float32)
     ig_mask = (label == 2).astype(np.float32)
 
     if orig_size % target_size == 0:
-        # 整数倍：Block Average
         scale = orig_size // target_size
         fg_soft = block_reduce(fg_mask, (scale, scale, scale), np.mean)
         ig_soft = block_reduce(ig_mask, (scale, scale, scale), np.mean)
     else:
-        # 非整数倍：anti-aliased resize
         fg_soft = resize(fg_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
         ig_soft = resize(ig_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
 
-    # 阈值化
     fg_down = (fg_soft > threshold).astype(np.uint8)
     ig_down = (ig_soft > threshold).astype(np.uint8)
 
-    # 合并：ignore 优先级最高
     label_down = np.zeros_like(fg_down, dtype=np.uint8)
     label_down[fg_down == 1] = 1
-    label_down[ig_down == 1] = 2  # ignore 覆盖 foreground
+    label_down[ig_down == 1] = 2
 
     return label_down
 
@@ -261,8 +261,8 @@ def main():
     print(f"Samples:    {len(df)} total, {len(tasks)} to process")
     print(f"            {skipped} skipped (exist), {missing} missing")
     print(f"Workers:    {num_workers}")
-    print(f"Image:      anti-aliased resize")
-    print(f"Label:      Block Average + threshold {LABEL_THRESHOLD}")
+    print(f"Image:      cubic spline (order=3)")
+    print(f"Label:      {LABEL_METHOD}" + (f" (threshold={LABEL_THRESHOLD})" if LABEL_METHOD == "block_avg" else ""))
     print("=" * 70)
 
     if not tasks:

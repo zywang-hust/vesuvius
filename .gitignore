@@ -24,3 +24,8 @@ outputs/
 
 # System
 .DS_Store
+
+# Local directories
+nnUNet/
+metrics/
+visualizations/
