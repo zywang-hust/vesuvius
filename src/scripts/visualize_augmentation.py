@@ -21,7 +21,7 @@ import torch
 import monai.transforms as MT
 
 # 配置
-DATA_DIR = Path(__file__).parent.parent.parent / "data" / "npy_160"
+DATA_DIR = Path(__file__).parent.parent.parent / "data" / "npy_160_nearest"
 OUTPUT_DIR = Path(__file__).parent.parent.parent / "visualizations"
 SAMPLE_IDX = 0
 
@@ -49,8 +49,8 @@ def get_full_transforms():
         MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
         # 遮挡
         MT.RandCoarseDropoutd(
-            keys=["image"], holes=20, spatial_size=(24, 24, 24),
-            dropout_holes=True, fill_value=0, prob=0.5,
+            keys=["image"], holes=15, spatial_size=(20, 20, 20),
+            dropout_holes=True, fill_value=0, prob=0.4,
         ),
         # 强度变换
         MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),
@@ -66,7 +66,7 @@ def get_individual_transforms():
         "Flip (Z)": MT.Compose([MT.Flipd(keys=["image", "label"], spatial_axis=0)]),
         "Rotate90 (XY)": MT.Compose([MT.Rotate90d(keys=["image", "label"], k=1, spatial_axes=(0, 1))]),
         "CoarseDropout": MT.Compose([
-            MT.RandCoarseDropoutd(keys=["image"], holes=20, spatial_size=(24, 24, 24),
+            MT.RandCoarseDropoutd(keys=["image"], holes=15, spatial_size=(20, 20, 20),
                                    dropout_holes=True, fill_value=0, prob=1.0)
         ]),
         "Contrast +15%": MT.Compose([MT.ScaleIntensityd(keys=["image"], minv=None, maxv=None, factor=0.15)]),
@@ -205,10 +205,10 @@ def main():
     print("Augmentations:")
     print("  - RandFlipd (3 axes, prob=0.5)")
     print("  - RandRotate90d (3 plane pairs, prob=0.5, max_k=3)")
-    print("  - RandCoarseDropoutd (20 holes × 24³, prob=0.5)")
-    print("  - RandScaleIntensityd (±15%, prob=0.5)")
-    print("  - RandShiftIntensityd (±0.1, prob=0.5)")
-    print("  - RandGaussianNoised (σ=0.01, prob=0.3)")
+    print("  - RandCoarseDropoutd (15 holes x 20^3, prob=0.4)")
+    print("  - RandScaleIntensityd (+/-15%, prob=0.5)")
+    print("  - RandShiftIntensityd (+/-0.1, prob=0.5)")
+    print("  - RandGaussianNoised (std=0.01, prob=0.3)")
     print()
 
     # 加载样本
