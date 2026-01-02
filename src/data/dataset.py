@@ -4,6 +4,7 @@ Dataset for Vesuvius Challenge
 关键特点:
 1. custom_collate 返回 list (不 stack)
 2. GPU 增强在 DataModule.on_after_batch_transfer() 中逐样本处理
+3. 增强配置与 train.py 保持一致 (RandRotated ±30°, CoarseDropout等)
 """
 
 import os
@@ -66,57 +67,6 @@ def custom_collate(batch):
     return batch  # 直接返回 list [(x, y, id), ...]
 
 
-def split_by_scroll_id(
-    data_dir: str,
-    val_scroll_ids: List[int] = [26002],
-) -> Tuple[List[str], List[str], List[str], List[str]]:
-    """
-    按 scroll_id 划分训练集和验证集
-
-    Args:
-        data_dir: 数据目录 (如 ../data/npy_160)
-        val_scroll_ids: 验证集 scroll_id
-
-    Returns:
-        train_images, train_labels, val_images, val_labels
-    """
-    data_dir = Path(data_dir)
-
-    # 查找 train.csv
-    csv_path = data_dir / "train.csv"
-    if not csv_path.exists():
-        csv_path = data_dir.parent / "raw" / "train.csv"
-
-    if not csv_path.exists():
-        raise FileNotFoundError(f"train.csv not found in {data_dir} or {data_dir.parent}/raw")
-
-    df = pd.read_csv(csv_path)
-
-    train_images, train_labels = [], []
-    val_images, val_labels = [], []
-
-    for _, row in df.iterrows():
-        vol_id = row["id"]
-        scroll_id = row["scroll_id"]
-
-        img_path = str(data_dir / "images" / f"{vol_id}.npy")
-        lbl_path = str(data_dir / "labels" / f"{vol_id}.npy")
-
-        # 检查文件是否存在
-        if not os.path.exists(img_path):
-            continue
-
-        if scroll_id in val_scroll_ids:
-            val_images.append(img_path)
-            val_labels.append(lbl_path)
-        else:
-            train_images.append(img_path)
-            train_labels.append(lbl_path)
-
-    print(f"Split by scroll_id: Train={len(train_images)}, Val={len(val_images)}")
-    return train_images, train_labels, val_images, val_labels
-
-
 def split_sequential(
     data_dir: str,
     val_ratio: float = 0.2,
@@ -177,7 +127,7 @@ class VesuviusDataModule(pl.LightningDataModule):
     关键特点:
     - custom_collate 返回 list
     - GPU 增强在 on_after_batch_transfer() 中逐样本处理
-    - 训练增强: RandFlip×3 + RandRotate90×3 + CoarseDropout + ScaleIntensity + ShiftIntensity + GaussianNoise
+    - 训练增强: RandFlip×3 + RandRotate90×3 + RandRotated(±30°) + CoarseDropout + ShiftIntensity + GaussianNoise
     - 验证增强: 无
     - 数据划分: 按顺序划分 (前 80% train, 后 20% val)
     """
@@ -185,14 +135,12 @@ class VesuviusDataModule(pl.LightningDataModule):
     def __init__(
         self,
         data_dir: str,
-        input_size: int = 160,
         batch_size: int = 1,
         num_workers: int = 8,
         val_ratio: float = 0.2,
     ):
         super().__init__()
         self.data_dir = data_dir
-        self.input_size = input_size
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.val_ratio = val_ratio
@@ -202,26 +150,31 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.val_transforms = self._get_val_transforms()
 
     def _get_train_transforms(self):
-        """训练增强 - 与 train.py 保持一致"""
+        """训练增强"""
         return MT.Compose([
-            # 几何变换 (90°旋转无插值误差)
+            # 几何变换: 翻转
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            # 几何变换: 90°整数倍旋转 (无插值误差)
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 1)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(1, 2)),
             MT.RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3, spatial_axes=(0, 2)),
+            # 几何变换: 连续旋转 ±30° (增加视角多样性)
+            MT.RandRotated(
+                keys=["image", "label"],
+                range_x=0.52, range_y=0.52, range_z=0.52,
+                prob=0.5, keep_size=True,
+                mode=["bilinear", "nearest"],
+            ),
             # 遮挡增强 (模拟缺损区域)
             MT.RandCoarseDropoutd(
                 keys=["image"], holes=20, spatial_size=(24, 24, 24),
                 dropout_holes=True, fill_value=0, prob=0.5,
             ),
             # 强度变换
-            MT.RandScaleIntensityd(keys=["image"], factors=0.15, prob=0.5),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-            # Clamp 到 [0,1] 保持与推理时输入分布一致
-            MT.Lambdad(keys=["image"], func=lambda x: torch.clamp(x, 0, 1)),
         ])
 
     def _get_val_transforms(self):
@@ -311,7 +264,7 @@ if __name__ == "__main__":
     print("Testing VesuviusDataset...")
 
     data_dir = "../data/npy_160"
-    train_imgs, train_lbls, val_imgs, val_lbls = split_by_scroll_id(data_dir)
+    train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(data_dir)
 
     train_ds = VesuviusDataset(train_imgs, train_lbls)
     print(f"Train dataset size: {len(train_ds)}")
@@ -323,7 +276,7 @@ if __name__ == "__main__":
     print(f"  Label: {label.shape}, {label.dtype}, unique={torch.unique(label).tolist()}")
 
     print("\nTesting DataModule with GPU transforms...")
-    dm = VesuviusDataModule(data_dir, input_size=160, batch_size=2)
+    dm = VesuviusDataModule(data_dir, batch_size=2)
     dm.setup()
 
     train_loader = dm.train_dataloader()
