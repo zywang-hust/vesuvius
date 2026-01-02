@@ -3,11 +3,15 @@
 本地训练脚本 - Vesuvius Challenge Surface Detection
 
 - Model: SegResNetDS (Deep Supervision)
+- Loss: DiceFocalLoss (Dice + Focal)
 - Input: 160³
 - Data: ../data/npy_160
 """
 
-import argparse
+import os
+# 显存优化 - 必须在 import torch 之前设置
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+
 from datetime import datetime
 
 import torch
@@ -18,7 +22,6 @@ from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
-import os
 from pathlib import Path
 from typing import List, Tuple, Optional
 
@@ -27,36 +30,37 @@ import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
 import monai.transforms as MT
-from monai.networks.nets.mednext import create_mednext
+from monai.networks.nets import SegResNetDS
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
-from losses.combined import CombinedLoss
+from losses.dice_focal import DiceFocalLoss
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "mednext_b"
+MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 160
 MAX_EPOCHS = 300
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 15
-ACCUMULATE_GRAD_BATCHES = 36  # batch=1, 保持 effective=36
-BATCH_SIZE = 1
+WARMUP_EPOCHS = 20  # 延长warmup以稳定Focal Loss初期梯度
+ACCUMULATE_GRAD_BATCHES = 12  # batch=3, effective=36
+BATCH_SIZE = 3
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 30
+EARLY_STOP_PATIENCE = 40  # 延长patience观察新损失函数收敛
 EARLY_STOP_MIN_DELTA = 0.001
 
-# MedNeXt 参数
-MEDNEXT_VARIANT = "B"  # S, B, M, L
-MEDNEXT_KERNEL_SIZE = 7  # 大卷积核
-MEDNEXT_DEEP_SUPERVISION = True
-# MedNeXt 输出5个尺度: 160³, 80³, 40³, 20³, 10³
-# 只监督前3层，20³/10³ 下采样过度，标签质量差
-DS_WEIGHTS = [1.0, 0.5, 0.25, 0, 0]
+# SegResNetDS 参数
+INIT_FILTERS = 32
+DS_DEPTH = 3  # Deep Supervision 层数
+DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
+
+# DiceFocalLoss 参数
+FOCAL_GAMMA = 2.0
+FOCAL_ALPHA = 0.75  # 前景权重
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -205,22 +209,25 @@ class VesuviusDataModule(pl.LightningDataModule):
 
 # ==================== Model ====================
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - MedNeXt with Deep Supervision"""
+    """Lightning Module - SegResNetDS with DiceFocalLoss"""
 
     def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = create_mednext(
-            variant=MEDNEXT_VARIANT,
+        self.model = SegResNetDS(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            kernel_size=MEDNEXT_KERNEL_SIZE,
-            deep_supervision=MEDNEXT_DEEP_SUPERVISION,
+            init_filters=INIT_FILTERS,
+            dsdepth=DS_DEPTH,
         )
 
-        self.loss_fn = CombinedLoss(ignore_index=2)
+        self.loss_fn = DiceFocalLoss(
+            ignore_index=2,
+            gamma=FOCAL_GAMMA,
+            alpha=FOCAL_ALPHA,
+        )
         self.ds_weights = DS_WEIGHTS
 
     def forward(self, x):
@@ -232,38 +239,46 @@ class VesuviusModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision: MedNeXt returns tuple of 5 scales [160³, 80³, 40³, 20³, 10³]
-        if isinstance(outputs, (list, tuple)) and len(outputs) > 1:
-            total_loss = 0
-            loss_components = {"tversky": 0, "ce": 0}
-
+        # Deep Supervision: 多尺度输出
+        if isinstance(outputs, list):
+            total_loss = 0.0
+            total_dice = 0.0
+            total_focal = 0.0
             for i, logits in enumerate(outputs):
-                # Downsample labels to match scale
+                # 下采样labels到对应尺度
                 if i > 0:
-                    scale_factor = 1 / (2 ** i)
-                    labels_down = torch.nn.functional.interpolate(
-                        labels.float(), scale_factor=scale_factor, mode='nearest'
+                    scale = 2 ** i
+                    labels_scaled = torch.nn.functional.interpolate(
+                        labels.float().unsqueeze(1) if labels.dim() == 4 else labels.float(),
+                        scale_factor=1/scale,
+                        mode='nearest'
+                    ).long().squeeze(1) if labels.dim() == 4 else torch.nn.functional.interpolate(
+                        labels.float(),
+                        scale_factor=1/scale,
+                        mode='nearest'
                     ).long()
                 else:
-                    labels_down = labels
+                    labels_scaled = labels
 
-                loss_dict = self.loss_fn(logits, labels_down, return_dict=True)
-                weight = self.ds_weights[i] if i < len(self.ds_weights) else 0.0
-                weighted_loss = loss_dict["loss"] * weight
-                total_loss += weighted_loss
+                loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
+                total_loss += self.ds_weights[i] * loss_dict["loss"]
+                total_dice += self.ds_weights[i] * loss_dict["dice"]
+                total_focal += self.ds_weights[i] * loss_dict["focal"]
 
-                loss_components["tversky"] += loss_dict["tversky"] * weight
-                loss_components["ce"] += loss_dict["ce"] * weight
-
-            loss_val = total_loss
+            # 归一化
+            weight_sum = sum(self.ds_weights[:len(outputs)])
+            loss_val = total_loss / weight_sum
+            dice_val = total_dice / weight_sum
+            focal_val = total_focal / weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
-            loss_components = {"tversky": loss_dict["tversky"], "ce": loss_dict["ce"]}
+            dice_val = loss_dict["dice"]
+            focal_val = loss_dict["focal"]
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/tversky", loss_components["tversky"], on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/ce", loss_components["ce"], on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, batch_size=batch_size)
 
         return loss_val
 
@@ -271,13 +286,10 @@ class VesuviusModule(pl.LightningModule):
         images, labels, frag_ids = batch
         batch_size = images.shape[0]
 
-        outputs = self(images)
-
-        # MedNeXt in eval mode returns single tensor (no DS)
-        if isinstance(outputs, (list, tuple)):
-            logits = outputs[0]
-        else:
-            logits = outputs
+        logits = self(images)
+        # 验证时只用全分辨率输出
+        if isinstance(logits, list):
+            logits = logits[0]
 
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
@@ -331,9 +343,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    # 统计有效 DS 层数
-    effective_ds = sum(1 for w in DS_WEIGHTS if w > 0)
-    run_name = f"mednext_{MEDNEXT_VARIANT.lower()}_k{MEDNEXT_KERNEL_SIZE}_ds{effective_ds}_{timestamp}"
+    run_name = f"segresnetds_dicefocal_{MODEL_INPUT_SIZE}_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -365,17 +375,16 @@ def main():
         offline=False,
     )
     wandb_logger.experiment.config.update({
-        "model": f"MedNeXt-{MEDNEXT_VARIANT}",
+        "model": "SegResNetDS",
         "input_size": MODEL_INPUT_SIZE,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
-        "loss": "TverskyLoss(α=0.5,β=0.5) + CE",
-        "mednext_variant": MEDNEXT_VARIANT,
-        "mednext_kernel_size": MEDNEXT_KERNEL_SIZE,
-        "deep_supervision": MEDNEXT_DEEP_SUPERVISION,
+        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})",
+        "init_filters": INIT_FILTERS,
+        "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
     })
 
@@ -395,19 +404,20 @@ def main():
     )
 
     torch.set_float32_matmul_precision('medium')
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
     print("\n" + "="*60)
-    print(f"Local Training - MedNeXt-{MEDNEXT_VARIANT} 160³")
+    print(f"Local Training - SegResNetDS {MODEL_INPUT_SIZE}³")
     print("="*60)
     print(f"Model:       {MODEL_NAME}")
-    print(f"Variant:     {MEDNEXT_VARIANT}")
-    print(f"Kernel:      {MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}x{MEDNEXT_KERNEL_SIZE}")
+    print(f"Filters:     {INIT_FILTERS}")
+    print(f"DS Depth:    {DS_DEPTH}")
     print(f"Input:       {MODEL_INPUT_SIZE}³")
     print(f"Batch:       {BATCH_SIZE}")
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
-    print(f"DS Weights:  {DS_WEIGHTS}")
-    print(f"Loss:        Tversky(0.5,0.5) + CE")
+    print(f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")
 
