@@ -23,18 +23,13 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
 from pathlib import Path
-from typing import List, Tuple, Optional
 
-import numpy as np
-import pandas as pd
-from torch.utils.data import Dataset, DataLoader
-
-import monai.transforms as MT
 from monai.networks.nets import SegResNetDS
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
 from losses.dice_focal import DiceFocalLoss
+from data.dataset import VesuviusDataModule
 
 
 # ==================== 硬编码配置 ====================
@@ -77,134 +72,6 @@ NUM_WORKERS = 8
 WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 # ========================================================================
-
-
-# ==================== Dataset ====================
-class VesuviusDataset(Dataset):
-    """3D CT volume dataset"""
-
-    def __init__(self, image_paths: List[str], label_paths: List[str]):
-        self.image_paths = image_paths
-        self.label_paths = label_paths
-
-    def __len__(self) -> int:
-        return len(self.image_paths)
-
-    def __getitem__(self, idx: int):
-        image = np.load(self.image_paths[idx])
-        label = np.load(self.label_paths[idx]).astype(np.uint8)
-        frag_id = Path(self.image_paths[idx]).stem
-
-        image_t = torch.from_numpy(image.astype(np.float16)).half()
-        label_t = torch.from_numpy(label).to(torch.uint8)
-
-        return image_t, label_t, frag_id
-
-
-def custom_collate(batch):
-    return batch
-
-
-def split_sequential(data_dir: str, val_ratio: float = 0.2):
-    """按顺序划分: 前 80% train, 后 20% val"""
-    data_dir = Path(data_dir)
-
-    csv_path = data_dir / "train.csv"
-    if not csv_path.exists():
-        csv_path = data_dir.parent / "raw" / "train.csv"
-
-    df = pd.read_csv(csv_path)
-
-    all_images, all_labels = [], []
-    for _, row in df.iterrows():
-        vol_id = row["id"]
-        img_path = str(data_dir / "images" / f"{vol_id}.npy")
-        lbl_path = str(data_dir / "labels" / f"{vol_id}.npy")
-
-        if os.path.exists(img_path):
-            all_images.append(img_path)
-            all_labels.append(lbl_path)
-
-    train_size = int(len(all_images) * (1 - val_ratio))
-
-    print(f"Sequential split: Train={train_size}, Val={len(all_images) - train_size}")
-    return (all_images[:train_size], all_labels[:train_size],
-            all_images[train_size:], all_labels[train_size:])
-
-
-class VesuviusDataModule(pl.LightningDataModule):
-    """DataModule with GPU augmentation"""
-
-    def __init__(self, data_dir: str, batch_size: int = 1, num_workers: int = 8, val_ratio: float = 0.2):
-        super().__init__()
-        self.data_dir = data_dir
-        self.batch_size = batch_size
-        self.num_workers = num_workers
-        self.val_ratio = val_ratio
-        self.train_transforms = self._get_train_transforms()
-        self.val_transforms = MT.Compose([])
-
-    def _get_train_transforms(self):
-        return MT.Compose([
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            MT.RandRotated(
-                keys=["image", "label"],
-                range_x=0.52, range_y=0.52, range_z=0.52,
-                prob=0.5, keep_size=True,
-                mode=["bilinear", "nearest"],
-            ),
-            MT.RandCoarseDropoutd(
-                keys=["image"], holes=20, spatial_size=(24, 24, 24),
-                dropout_holes=True, fill_value=0, prob=0.5,
-            ),
-            MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
-            MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-        ])
-
-    def setup(self, stage=None):
-        train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
-            self.data_dir, val_ratio=self.val_ratio
-        )
-        self.train_dataset = VesuviusDataset(train_imgs, train_lbls)
-        self.val_dataset = VesuviusDataset(val_imgs, val_lbls)
-
-    def train_dataloader(self):
-        return DataLoader(
-            self.train_dataset, batch_size=self.batch_size, shuffle=True,
-            num_workers=self.num_workers, collate_fn=custom_collate,
-            pin_memory=True, persistent_workers=self.num_workers > 0,
-            prefetch_factor=4 if self.num_workers > 0 else None, drop_last=True,
-        )
-
-    def val_dataloader(self):
-        return DataLoader(
-            self.val_dataset, batch_size=self.batch_size, shuffle=False,
-            num_workers=self.num_workers, collate_fn=custom_collate,
-            pin_memory=True, persistent_workers=self.num_workers > 0,
-            prefetch_factor=4 if self.num_workers > 0 else None,
-        )
-
-    def on_after_batch_transfer(self, batch, dataloader_idx):
-        if not isinstance(batch, list):
-            return batch
-
-        device = self.trainer.strategy.root_device
-        transforms = self.train_transforms if self.trainer.training else self.val_transforms
-
-        images = torch.stack([x for x, y, fid in batch]).to(device, non_blocking=True)
-        labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
-        frag_ids = [fid for x, y, fid in batch]
-
-        x_list, y_list = [], []
-        for i in range(len(frag_ids)):
-            data = {"image": images[i], "label": labels[i]}
-            data = transforms(data)
-            x_list.append(data["image"])
-            y_list.append(data["label"])
-
-        return torch.stack(x_list), torch.stack(y_list).long(), frag_ids
 
 
 # ==================== Model ====================
@@ -343,7 +210,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_dicefocal_{MODEL_INPUT_SIZE}_{timestamp}"
+    run_name = f"segresnetds_rot90_noDropout_{MODEL_INPUT_SIZE}_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",

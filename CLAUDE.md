@@ -123,8 +123,8 @@ src/
 
 #### **Augmentation Strategy** (`src/data/dataset.py`)
 Applied **on GPU** during training via MONAI transforms in `on_after_batch_transfer()`:
-- **Geometric**: RandFlipd (3 axes, 50%), RandRotated (±30°, 50%)
-- **Occlusion**: RandCoarseDropoutd (20 holes × 24³ for 160³ input ≈ 3.2% average dropout)
+- **Geometric**: RandFlipd (3 axes, 50%), RandRotate90d (xy平面, 50%), RandRotated (±30°, 50%)
+- **Occlusion**: RandCoarseDropoutd (20 holes × 24³, 当前消融关闭)
 - **Intensity**: RandShiftIntensityd (±0.1), RandGaussianNoised (σ=0.01)
 - **Mode**: Bilinear for images, nearest for labels to preserve discrete classes
 - **Validation**: No augmentation (empty transform compose)
@@ -254,6 +254,44 @@ Betti matching from algebraic topology compares topological features in each dim
 - **Loss design**: TverskyLoss (α=0.7) emphasizes recall to prevent splits
 
 ## Dataset Details
+
+### Data Format Specification
+
+#### Raw Data (`data/raw/`)
+```
+data/raw/
+├── train.csv              # id, scroll_id 两列
+├── train_images/*.tif     # 原始 CT volumes
+└── train_masks/*.tif      # 原始标注
+```
+- **Image**: `(320, 320, 320)`, uint8, range `[0, 255]`
+- **Label**: `(320, 320, 320)`, uint8, values `{0, 1, 2}`
+- **文件名**: 纯数字 ID (如 `1004283650.tif`)
+- **样本数**: 786
+
+#### Preprocessed Data (`data/npy_160/`)
+```
+data/npy_160/
+├── train.csv              # 同 raw
+├── images/*.npy           # 预处理后的 volumes
+└── labels/*.npy           # 预处理后的标注
+```
+- **Image**: `(1, 160, 160, 160)`, float16, range `[0.0, 1.0]`
+- **Label**: `(1, 160, 160, 160)`, uint8, values `{0, 1, 2}`
+- **文件名**: 纯数字 ID (如 `1004283650.npy`)
+- **Channel 维度**: 第 0 维是 channel，用于 MONAI transforms 兼容
+
+#### Data Loading Pipeline
+```python
+# Dataset.__getitem__ 返回
+image: torch.Tensor  # (1, 160, 160, 160), float16
+label: torch.Tensor  # (1, 160, 160, 160), uint8
+frag_id: str         # 如 "1004283650"
+
+# on_after_batch_transfer 后
+images: torch.Tensor  # (B, 1, 160, 160, 160), float32
+labels: torch.Tensor  # (B, 1, 160, 160, 160), long
+```
 
 ### Data Acquisition
 - **Source**: Herculaneum papyrus scrolls (carbonized in AD 79)

@@ -4,7 +4,7 @@ Dataset for Vesuvius Challenge
 关键特点:
 1. custom_collate 返回 list (不 stack)
 2. GPU 增强在 DataModule.on_after_batch_transfer() 中逐样本处理
-3. 增强配置: Flip×3 + RandRotated(±30°) + CoarseDropout + ShiftIntensity + GaussianNoise
+3. 增强配置: Flip×3 + Rotate90(xy) + RandRotated(±30°) + ShiftIntensity + GaussianNoise
 """
 
 import os
@@ -89,11 +89,13 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.val_transforms = MT.Compose([])
 
     def _get_train_transforms(self):
-        """训练增强 - 严格保持与 37261c4 一致"""
+        """训练增强"""
         return MT.Compose([
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            # 绕 Z 轴 90° 旋转 (xy 平面内)，无插值损失
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
             MT.RandRotated(
                 keys=["image", "label"],
                 range_x=0.52, range_y=0.52, range_z=0.52,
