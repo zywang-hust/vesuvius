@@ -36,7 +36,7 @@ WARMUP_EPOCHS = 20
 EARLY_STOP_PATIENCE = 40
 
 # SwinUNETR 参数
-FEATURE_SIZE = 24  # 默认配置
+FEATURE_SIZE = 48  # SSL 预训练权重要求 feature_size=48
 USE_SSL_PRETRAINED = True  # 使用预训练权重
 USE_CHECKPOINT = False  # 默认配置
 
@@ -305,6 +305,7 @@ class VesuviusModule(pl.LightningModule):
     def _load_ssl_weights(self):
         """加载 MONAI 官方 SSL 预训练权重"""
         import requests
+        import re
         from io import BytesIO
 
         # MONAI Model Zoo: Self-supervised pre-trained weights for SwinUNETR
@@ -328,13 +329,16 @@ class VesuviusModule(pl.LightningModule):
 
             # SSL 权重结构: ssl_weights["model"], key 前缀是 "encoder."
             # SwinUNETR 的 key 前缀是 "swinViT."
+            # 还需要修复: layers1.0.0. -> layers1.0.
             ssl_dict = ssl_weights["model"]
 
-            # 转换 key: encoder.xxx -> swinViT.xxx
+            # 转换 key
             converted_dict = {}
             for k, v in ssl_dict.items():
-                if k.startswith("encoder."):
+                if k.startswith("encoder.") and isinstance(v, torch.Tensor):
                     new_key = k.replace("encoder.", "swinViT.", 1)
+                    # 修复 layer 命名: layersX.0.0. -> layersX.0.
+                    new_key = re.sub(r'layers(\d+)\.0\.0\.', r'layers\1.0.', new_key)
                     converted_dict[new_key] = v
 
             # 只加载匹配的层
