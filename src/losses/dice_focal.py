@@ -1,8 +1,9 @@
 """
-DiceFocalLoss with ignore_index support
+DiceFocalLoss with ignore_index support and optional label smoothing
 
 Dice Loss: 区域级overlap，天然对类别不平衡鲁棒
 Focal Loss: 关注困难样本（边界），提升SurfaceDice
+Label Smoothing: 仅对 FocalLoss 应用，软化 target 防止过拟合
 
 手动实现以正确处理 ignore regions (label=2)
 """
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 
 
 class DiceFocalLoss(nn.Module):
-    """DiceFocalLoss = DiceLoss + FocalLoss (with ignore_index support)
+    """DiceFocalLoss = DiceLoss + FocalLoss (with ignore_index and label_smoothing support)
 
     Args:
         ignore_index: 忽略的标签值 (default: 2)
@@ -21,6 +22,7 @@ class DiceFocalLoss(nn.Module):
         alpha: Focal Loss 的前景权重 (default: 0.75)
         lambda_dice: Dice Loss 权重 (default: 1.0)
         lambda_focal: Focal Loss 权重 (default: 1.0)
+        label_smoothing: 仅对 FocalLoss 应用的平滑系数 (default: 0.0)
     """
 
     def __init__(
@@ -31,6 +33,7 @@ class DiceFocalLoss(nn.Module):
         lambda_dice: float = 1.0,
         lambda_focal: float = 1.0,
         smooth: float = 1e-5,
+        label_smoothing: float = 0.0,
     ):
         super().__init__()
         self.ignore_index = ignore_index
@@ -39,6 +42,7 @@ class DiceFocalLoss(nn.Module):
         self.lambda_dice = lambda_dice
         self.lambda_focal = lambda_focal
         self.smooth = smooth
+        self.label_smoothing = label_smoothing
 
     def forward(self, logits, targets, return_dict=False):
         """
@@ -58,12 +62,11 @@ class DiceFocalLoss(nn.Module):
         pred_fg = probs[:, 1:2]  # (B, 1, D, H, W) - 前景概率
         pred_bg = probs[:, 0:1]  # (B, 1, D, H, W) - 背景概率
 
-        # Ground truth
+        # Ground truth (hard labels for Dice)
         target_fg = (targets == 1).float()  # (B, 1, D, H, W)
         target_bg = (targets == 0).float()  # (B, 1, D, H, W)
 
-        # ===== Dice Loss (only on valid regions) =====
-        # 只计算前景类的Dice
+        # ===== Dice Loss (保持 hard label，不受 smoothing 影响) =====
         intersection = (pred_fg * target_fg * mask).sum()
         pred_sum = (pred_fg * mask).sum()
         target_sum = (target_fg * mask).sum()
@@ -71,31 +74,40 @@ class DiceFocalLoss(nn.Module):
         dice = (2.0 * intersection + self.smooth) / (pred_sum + target_sum + self.smooth)
         dice_loss = 1.0 - dice
 
-        # ===== Focal Loss (only on valid regions) =====
-        # Focal Loss: -alpha * (1-pt)^gamma * log(pt)
-        # 对前景: pt = pred_fg, alpha = self.alpha
-        # 对背景: pt = pred_bg, alpha = 1 - self.alpha
-
-        # 前景的focal loss
-        pt_fg = pred_fg * target_fg + pred_bg * (1 - target_fg)  # pt for each voxel
-        # 但我们需要分别处理前景和背景
-
-        # 更简洁的实现：使用交叉熵 + focal权重
-        # CE = -log(pt)
-        # Focal = (1-pt)^gamma * CE
-
+        # ===== Focal Loss (应用 label smoothing) =====
         eps = 1e-7
-        # 前景voxel: target=1
-        focal_fg = -self.alpha * ((1 - pred_fg + eps) ** self.gamma) * torch.log(pred_fg + eps)
-        focal_fg = (focal_fg * target_fg * mask).sum()
+        ε = self.label_smoothing
 
-        # 背景voxel: target=0
-        focal_bg = -(1 - self.alpha) * ((1 - pred_bg + eps) ** self.gamma) * torch.log(pred_bg + eps)
-        focal_bg = (focal_bg * target_bg * mask).sum()
+        if ε > 0:
+            # Label smoothing: soft_target = hard_target * (1-ε) + ε/K, K=2
+            # 前景 voxel (target=1): soft_fg = 1*(1-ε) + ε/2 = 1 - ε/2
+            # 背景 voxel (target=0): soft_fg = 0*(1-ε) + ε/2 = ε/2
+            soft_target_fg = target_fg * (1 - ε) + ε / 2  # 各 voxel 对前景类的 soft target
+            soft_target_bg = target_bg * (1 - ε) + ε / 2  # 各 voxel 对背景类的 soft target
+
+            # Focal Loss with soft targets:
+            # L = -α * soft_fg * (1-pred_fg)^γ * log(pred_fg)
+            #     -(1-α) * soft_bg * (1-pred_bg)^γ * log(pred_bg)
+            focal_fg = -self.alpha * soft_target_fg * ((1 - pred_fg + eps) ** self.gamma) * torch.log(pred_fg + eps)
+            focal_bg = -(1 - self.alpha) * soft_target_bg * ((1 - pred_bg + eps) ** self.gamma) * torch.log(pred_bg + eps)
+
+            # mask 确保 ignore 区域不贡献 loss
+            focal_loss_raw = (focal_fg + focal_bg) * mask
+        else:
+            # 无 smoothing: 原始实现
+            # 前景voxel: target=1
+            focal_fg = -self.alpha * ((1 - pred_fg + eps) ** self.gamma) * torch.log(pred_fg + eps)
+            focal_fg = focal_fg * target_fg * mask
+
+            # 背景voxel: target=0
+            focal_bg = -(1 - self.alpha) * ((1 - pred_bg + eps) ** self.gamma) * torch.log(pred_bg + eps)
+            focal_bg = focal_bg * target_bg * mask
+
+            focal_loss_raw = focal_fg + focal_bg
 
         # 归一化
         num_valid = mask.sum() + eps
-        focal_loss = (focal_fg + focal_bg) / num_valid
+        focal_loss = focal_loss_raw.sum() / num_valid
 
         # ===== Total Loss =====
         total_loss = self.lambda_dice * dice_loss + self.lambda_focal * focal_loss

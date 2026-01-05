@@ -56,6 +56,7 @@ DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
 # DiceFocalLoss 参数
 FOCAL_GAMMA = 2.0
 FOCAL_ALPHA = 0.75  # 前景权重
+LABEL_SMOOTHING = 0.1  # 仅对 FocalLoss 应用
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -94,6 +95,7 @@ class VesuviusModule(pl.LightningModule):
             ignore_index=2,
             gamma=FOCAL_GAMMA,
             alpha=FOCAL_ALPHA,
+            label_smoothing=LABEL_SMOOTHING,
         )
         self.ds_weights = DS_WEIGHTS
 
@@ -210,7 +212,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_rot90_noDropout_{MODEL_INPUT_SIZE}_{timestamp}"
+    run_name = f"segresnetds_ls{LABEL_SMOOTHING}_{MODEL_INPUT_SIZE}_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -249,10 +251,11 @@ def main():
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
-        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})",
+        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})",
         "init_filters": INIT_FILTERS,
         "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
+        "label_smoothing": LABEL_SMOOTHING,
     })
 
     trainer = pl.Trainer(
@@ -284,7 +287,7 @@ def main():
     print(f"Batch:       {BATCH_SIZE}")
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
-    print(f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
+    print(f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")
 

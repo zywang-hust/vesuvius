@@ -153,18 +153,17 @@ Applied **on GPU** during training via MONAI transforms in `on_after_batch_trans
 - Limited impact on: topology errors (⭐), bridge artifacts (⭐), split errors (⭐⭐)
 - Typical improvement: Dice +1-3%
 
-#### **Loss Function** (`src/losses/combined.py`)
+#### **Loss Function** (`src/losses/dice_focal.py`)
 ```python
-TverskyLoss(α=0.5, β=0.5) + DiceCELoss
+DiceFocalLoss(gamma=2.0, alpha=0.75, ignore_index=2)
 ```
-- **TverskyLoss**: α=β=0.5 (balanced recall/precision)
-- **DiceCELoss**: Dice + CrossEntropy combined
-- **ignore_label=2**: One-hot encode only valid regions (0, 1), mask losses
+- **DiceLoss**: 处理类别不平衡
+- **FocalLoss**: γ=2.0 聚焦难分类样本，α=0.75 前景权重
+- **ignore_index=2**: 排除未标注区域
+- **Deep Supervision**: 多尺度损失权重 `[1.0, 0.5, 0.25]`
 
-**Design rationale**:
-- α=0.5, β=0.5 provides balance between recall and precision
-- DiceCELoss reduces false positives (bridging artifacts) and false negatives
-- Together optimizes for competition metric (TopoScore + SurfaceDice + VOI)
+**历史变更**:
+- `TverskyLoss + DiceCELoss` → `DiceFocalLoss` (commit 37261c4)
 
 #### **Data Split Strategy** (`src/data/dataset.py`)
 Two modes available:
@@ -357,15 +356,16 @@ Hardcoded in `src/scripts/train.py`:
 | Learning Rate | 1e-3 | Warmup-safe for FP16 |
 | Weight Decay | 1e-4 | L2 regularization |
 | Precision | FP16-mixed | GPU acceleration |
-| Max Epochs | 200 | Extended training |
+| Max Epochs | 300 | Extended training |
 | Early Stop Patience | 20 epochs | Prevent overfitting |
-| Warmup Epochs | 10 | Stable FP16 training (extended from 5) |
+| Warmup Epochs | 10 | Stable FP16 training |
 | Gradient Clip | 1.0 (norm) | Prevent instability |
 | Optimizer | AdamW | |
 | Scheduler | Warmup (10 epochs) → CosineAnneal | |
+| Loss | DiceFocalLoss(γ=2.0, α=0.75) | Focal + Dice |
 
 **Model-specific parameters**:
-- SegResNetDS: `init_filters=32`, `dsdepth=3`, `dropout_prob=0.2`
+- SegResNetDS: `init_filters=32`, `dsdepth=3` (无 dropout_prob)
 
 **DataLoader settings**:
 - Num workers: 8 (CPU loaders)
@@ -373,21 +373,35 @@ Hardcoded in `src/scripts/train.py`:
 - Pin memory: True
 - Val ratio: 0.2 (20%)
 
-## Current Training Results
+## Current Experiment Status
 
-**Latest checkpoint**: `segresnetds_160_ds3_lr1e3_1217_0149/epoch_170_dice_0.7556.ckpt`
+### 最新 Checkpoint
+```
+logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_263_dice_0.5398.ckpt
+```
 
-**Validation metrics** (averaged over 162 samples):
-- **Dice Score**: 0.7556 (computed on full validation set)
-- Model: SegResNetDS with Deep Supervision
-- Input size: 160³
-- This metric is computed at each validation epoch on ALL 162 validation samples
+### 当前增强配置 (dataset.py)
+```python
+RandFlipd × 3 轴 (prob=0.5)
+RandRotate90d (xy平面, prob=0.5)  # 新增 commit e9c0ffd
+RandRotated (±30°, prob=0.5)
+# CoarseDropout 当前关闭 (消融实验 commit 611a0cc)
+RandShiftIntensityd (±0.1, prob=0.5)
+RandGaussianNoised (σ=0.01, prob=0.3)
+```
 
-**Note on metric computation**:
-- Training uses simple binary Dice on non-ignore voxels (label != 2)
-- For submission, use full topological metrics (TopoScore + SurfaceDice@τ + VOI_score)
-- Use `evaluate.py` for offline validation with all metrics
-- Use `postprocess_eval.py` to search for optimal post-processing parameters
+### 实验历史 (按时间倒序)
+| Commit | 变更 | 备注 |
+|--------|------|------|
+| e9c0ffd | +RandRotate90d(xy) | 无插值损失 |
+| 611a0cc | -CoarseDropout | 消融实验 |
+| 37261c4 | DiceFocalLoss | 替代 TverskyLoss+DiceCE |
+
+### 验证集分析结论
+- **FP/FN 比例**: 约 3.7 (误检 > 漏检)
+- **VOI_merge ≈ VOI_split ≈ 1.4**: 桥接和断裂问题相当
+- **TopoScore 是瓶颈**: 0.16-0.25，SurfaceDice 已较好 (0.87+)
+- **最佳阈值**: 0.6 (Score=0.5629)
 
 ## Inference Strategy (`src/scripts/inference.py`)
 
@@ -613,6 +627,110 @@ This pattern ensures compatibility with both SegResNet and SegResNetDS.
 
 ## Important Notes & Common Pitfalls
 
+### 常见编码错误 (Claude 易犯)
+
+#### 1. 模型构建
+```python
+# ❌ 错误: create_model 不存在
+from core.models import create_model
+
+# ✅ 正确: 直接用 MONAI 或参考 inference.py 的 build_model
+from monai.networks.nets import SegResNetDS
+model = SegResNetDS(
+    spatial_dims=3,
+    in_channels=1,
+    out_channels=2,
+    init_filters=32,
+    dsdepth=3,
+)
+
+# ❌ 错误: SegResNetDS 没有 dropout_prob 参数
+model = SegResNetDS(..., dropout_prob=0.2)  # TypeError
+
+# ✅ 正确: SegResNet 有 dropout_prob，SegResNetDS 没有
+```
+
+#### 2. 数据维度处理
+```python
+# 数据格式: (1, 160, 160, 160) 带 channel 维度
+
+# ❌ 错误: 直接用于可视化
+image = np.load("xxx.npy")  # (1, 160, 160, 160)
+plt.imshow(image[80])  # TypeError: Invalid shape
+
+# ✅ 正确: squeeze channel 维度
+image = np.load("xxx.npy")
+if image.ndim == 4:
+    image = image[0]  # (160, 160, 160)
+plt.imshow(image[80])
+
+# ⚠️ 注意: MONAI transforms 需要 channel 维度，可视化不需要
+```
+
+#### 3. Checkpoint 路径
+```python
+# ❌ 错误: 假设旧路径存在
+CHECKPOINT = "/root/.../epoch_170_dice_0.7556.ckpt"
+
+# ✅ 正确: 先确认路径，或让用户指定
+# 当前最新: logs/segresnetds_dicefocal_160_0102_1117/checkpoints/
+```
+
+#### 4. 验证集样本 ID
+```python
+# ❌ 错误: 假设样本 ID 格式为 "scroll_id_xxxxx"
+sample_id = "26002_00039"
+
+# ✅ 正确: 样本 ID 是纯数字
+sample_id = "1004283650"  # 从 train.csv 的 id 列获取
+```
+
+#### 5. 显存占用时推理
+```python
+# ❌ 错误: 训练时显存被占用，直接跑大 batch 推理
+model.eval()
+for batch in dataloader:  # 可能 OOM
+
+# ✅ 正确: batch=1 逐个推理，及时清理
+for sample in samples:
+    with torch.no_grad():
+        pred = model(sample.unsqueeze(0))
+    torch.cuda.empty_cache()  # 释放显存
+```
+
+#### 6. 上采样分辨率
+```python
+# ❌ 错误: 直接 zoom 到 320 假设原始都是 320³
+pred_320 = zoom(pred_160, 2.0, order=0)
+
+# ✅ 正确: 根据实际原始尺寸计算 scale
+raw_shape = tifffile.imread(raw_path).shape  # 可能是 (320,320,320) 或其他
+scale = raw_shape[0] / pred.shape[0]
+pred_full = zoom(pred, scale, order=0)
+```
+
+#### 7. MONAI transforms spatial_axes
+```python
+# 数据格式: (C, D, H, W) = (C, Z, Y, X)
+
+# ❌ 错误: 混淆 spatial_axes
+MT.RandRotate90d(..., spatial_axes=(0, 1))  # 这是 Z-Y 平面，不是 xy
+
+# ✅ 正确: xy 平面 = (1, 2) = (Y, X)，绕 Z 轴旋转
+MT.RandRotate90d(..., spatial_axes=(1, 2))  # xy 平面内旋转
+```
+
+### GPU 显存注意事项
+
+| 操作 | 显存占用 | 建议 |
+|------|---------|------|
+| 训练 batch=3 | ~20 GB | RTX 4090 可用 |
+| 推理 batch=1 | ~8 GB | 训练时可同时跑 |
+| 推理 batch=4 | ~16 GB | 需单独 GPU |
+| TTA (8 flip) | ~10 GB | 逐个 flip 处理 |
+
+**训练时跑推理脚本**: 必须 `batch=1` 并加 `torch.cuda.empty_cache()`
+
 ### Data Types & Shapes
 
 - **Images during loading**: float16 → float32 on GPU
@@ -657,3 +775,47 @@ This pattern ensures compatibility with both SegResNet and SegResNetDS.
 **Core**: `pytorch_lightning`, `monai`, `torch`, `numpy`, `scipy`, `tifffile`, `wandb`
 **Metrics**: `edt`, `surface-distance`, `topometrics` (install from `metrics/topological-metrics-kaggle`)
 **System**: GPU with CUDA, 24+ GB VRAM (RTX 4090), 8+ CPU cores
+
+## 分析脚本 (未跟踪)
+
+`src/scripts/` 下的临时分析脚本：
+
+| 脚本 | 用途 |
+|------|------|
+| `analyze_fp_fn.py` | 分析 FP/FN 比例和 VOI_split/merge |
+| `analyze_threshold.py` | 测试不同阈值对指标的影响 |
+| `analyze_thickness.py` | 分析 GT 和预测的厚度、CC 数量 |
+| `export_predictions_for_3d_view.py` | 导出预测结果供 3D 查看 |
+| `visualize_augmentation.py` | 可视化数据增强效果 |
+
+## 用户偏好与约定
+
+### 代码风格
+- **禁止自行运行长耗时程序** - 写好脚本让用户执行
+- **硬编码配置** - 不使用命令行参数，直接修改脚本内常量
+- **中文交流** - 所有解释和讨论使用中文
+
+### 脚本编写约定
+```python
+# 配置区放在文件开头，大写常量
+CHECKPOINT = "/root/lanyun-tmp/kaggle/logs/xxx/checkpoints/xxx.ckpt"
+DATA_DIR = Path("/root/lanyun-tmp/kaggle/data/npy_160")
+THRESHOLD = 0.5
+DEVICE = "cuda"
+
+# 输出目录统一放在 visualizations/ 或 export_*/
+OUT_DIR = Path("/root/lanyun-tmp/kaggle/visualizations/xxx")
+```
+
+### 路径约定
+```
+/root/lanyun-tmp/kaggle/
+├── data/
+│   ├── raw/              # 原始 TIF (320³)
+│   ├── npy_160/          # 预处理 NPY (160³)
+│   └── npy_fullres/      # 全分辨率 NPY
+├── logs/                 # 训练日志和 checkpoints
+├── src/scripts/          # 所有脚本
+├── visualizations/       # 可视化输出
+└── export_*/             # 导出文件
+```

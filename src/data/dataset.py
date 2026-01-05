@@ -94,8 +94,8 @@ class VesuviusDataModule(pl.LightningDataModule):
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            # 绕 Z 轴 90° 旋转 (xy 平面内)，无插值损失
-            MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
+            # [关闭] RandRotate90d - 消融实验
+            # MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
             MT.RandRotated(
                 keys=["image", "label"],
                 range_x=0.52, range_y=0.52, range_z=0.52,
