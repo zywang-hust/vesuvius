@@ -49,14 +49,14 @@ EARLY_STOP_PATIENCE = 40  # 延长patience观察新损失函数收敛
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
-INIT_FILTERS = 32
+INIT_FILTERS = 48
 DS_DEPTH = 3  # Deep Supervision 层数
 DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
 
 # DiceFocalLoss 参数
 FOCAL_GAMMA = 2.0
 FOCAL_ALPHA = 0.75  # 前景权重
-LABEL_SMOOTHING = 0.1  # 仅对 FocalLoss 应用
+LABEL_SMOOTHING = 0.0  # 关闭 label smoothing
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -212,7 +212,7 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_ls{LABEL_SMOOTHING}_{MODEL_INPUT_SIZE}_{timestamp}"
+    run_name = f"segresnetds_f{INIT_FILTERS}_{MODEL_INPUT_SIZE}_{timestamp}"
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
