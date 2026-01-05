@@ -15,8 +15,6 @@
 import os
 # 显存优化 - 必须在 import torch 之前设置
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
-# 禁用 rich progress bar，避免 Kaggle notebook 渲染问题
-os.environ['TERM'] = 'dumb'
 
 import sys
 sys.path.insert(0, '/kaggle/input/vesuvius-scripts/vesuvius-main/src')
@@ -26,10 +24,10 @@ sys.path.insert(0, '/kaggle/input/vesuvius-scripts/vesuvius-main/src')
 # ============================================================
 DATA_DIR = "/kaggle/input/vesuvius-1603/npy_160"
 MODEL_INPUT_SIZE = 160
-BATCH_SIZE = 2  # SwinUNETR 显存占用较大
-ACCUMULATE = 18  # batch=2, effective=36
+BATCH_SIZE = 4
+ACCUMULATE = 9  # batch=4, effective=36
 MAX_EPOCHS = 300
-LR = 1e-4  # SwinUNETR 预训练模型用较低学习率
+LR = 4e-4  # SwinUNETR 预训练模型
 LR_MIN = 1e-7
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 20
@@ -270,7 +268,7 @@ class DiceFocalLoss(nn.Module):
 # Cell 5: 模型 - SwinUNETR with SSL
 # ============================================================
 from datetime import datetime
-from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor, TQDMProgressBar
+from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor
 from pytorch_lightning.loggers import WandbLogger
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
@@ -495,7 +493,6 @@ trainer = pl.Trainer(
             verbose=True,
         ),
         LearningRateMonitor(logging_interval="epoch"),
-        TQDMProgressBar(refresh_rate=10),  # 简单进度条，避免 rich 渲染问题
     ],
     logger=wandb_logger,
     log_every_n_steps=10,
