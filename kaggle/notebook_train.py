@@ -313,24 +313,35 @@ class VesuviusModule(pl.LightningModule):
             # 尝试从本地缓存加载
             cache_path = "/kaggle/working/ssl_pretrained_weights.pth"
             if os.path.exists(cache_path):
-                ssl_weights = torch.load(cache_path, map_location="cpu")
+                ssl_weights = torch.load(cache_path, map_location="cpu", weights_only=False)
                 print("Loaded from cache")
             else:
                 # 下载权重
                 response = requests.get(ssl_url, timeout=60)
                 response.raise_for_status()
-                ssl_weights = torch.load(BytesIO(response.content), map_location="cpu")
+                ssl_weights = torch.load(BytesIO(response.content), map_location="cpu", weights_only=False)
                 # 缓存到本地
                 torch.save(ssl_weights, cache_path)
                 print("Downloaded and cached")
 
-            # 只加载 swinViT encoder 部分
+            # SSL 权重结构: ssl_weights["model"], key 前缀是 "encoder."
+            # SwinUNETR 的 key 前缀是 "swinViT."
+            ssl_dict = ssl_weights["model"]
+
+            # 转换 key: encoder.xxx -> swinViT.xxx
+            converted_dict = {}
+            for k, v in ssl_dict.items():
+                if k.startswith("encoder."):
+                    new_key = k.replace("encoder.", "swinViT.", 1)
+                    converted_dict[new_key] = v
+
+            # 只加载匹配的层
             model_dict = self.model.state_dict()
-            ssl_dict = {k: v for k, v in ssl_weights["state_dict"].items()
-                       if k in model_dict and v.shape == model_dict[k].shape}
-            model_dict.update(ssl_dict)
+            matched_dict = {k: v for k, v in converted_dict.items()
+                          if k in model_dict and v.shape == model_dict[k].shape}
+            model_dict.update(matched_dict)
             self.model.load_state_dict(model_dict)
-            print(f"Loaded {len(ssl_dict)}/{len(model_dict)} layers from SSL weights")
+            print(f"Loaded {len(matched_dict)}/{len(model_dict)} layers from SSL weights")
         except Exception as e:
             print(f"Warning: Failed to load SSL weights: {e}")
             print("Training from scratch")
