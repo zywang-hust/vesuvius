@@ -34,8 +34,9 @@ WARMUP_EPOCHS = 20
 EARLY_STOP_PATIENCE = 40
 
 # SwinUNETR 参数
-FEATURE_SIZE = 48  # 默认配置
+FEATURE_SIZE = 24  # 默认配置
 USE_SSL_PRETRAINED = True  # 使用预训练权重
+USE_CHECKPOINT = False  # 默认配置
 
 # DiceFocalLoss 参数
 FOCAL_GAMMA = 2.0
@@ -282,11 +283,10 @@ class VesuviusModule(pl.LightningModule):
         self.save_hyperparameters()
 
         self.model = SwinUNETR(
-            img_size=(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
             in_channels=1,
             out_channels=2,
             feature_size=FEATURE_SIZE,
-            use_checkpoint=True,  # 节省显存
+            use_checkpoint=USE_CHECKPOINT,
         )
 
         # 加载 SSL 预训练权重
@@ -447,6 +447,7 @@ wandb_logger.experiment.config.update({
     "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})",
     "feature_size": FEATURE_SIZE,
     "use_ssl_pretrained": USE_SSL_PRETRAINED,
+    "use_checkpoint": USE_CHECKPOINT,
     "label_smoothing": LABEL_SMOOTHING,
 })
 
