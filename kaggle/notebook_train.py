@@ -37,6 +37,7 @@ EARLY_STOP_PATIENCE = 40
 FEATURE_SIZE = 48  # SSL 预训练权重要求 feature_size=48
 USE_SSL_PRETRAINED = True  # 使用预训练权重
 USE_CHECKPOINT = False  # 默认配置
+USE_V2 = True  # v2 添加 residual conv blocks
 
 # DiceFocalLoss 参数
 FOCAL_GAMMA = 2.0
@@ -287,6 +288,7 @@ class VesuviusModule(pl.LightningModule):
             out_channels=2,
             feature_size=FEATURE_SIZE,
             use_checkpoint=USE_CHECKPOINT,
+            use_v2=USE_V2,
         )
 
         # 加载 SSL 预训练权重
@@ -437,7 +439,7 @@ model = VesuviusModule(
 
 # Run name
 timestamp = datetime.now().strftime("%m%d_%H%M")
-run_name = f"kaggle_swinunetr_ssl_{MODEL_INPUT_SIZE}_{timestamp}"
+run_name = f"kaggle_swinunetr_v2_ssl_{MODEL_INPUT_SIZE}_{timestamp}"
 
 # WandB Logger
 wandb_logger = WandbLogger(
@@ -448,7 +450,7 @@ wandb_logger = WandbLogger(
     offline=WANDB_OFFLINE,
 )
 wandb_logger.experiment.config.update({
-    "model": "SwinUNETR",
+    "model": "SwinUNETR_v2" if USE_V2 else "SwinUNETR",
     "input_size": MODEL_INPUT_SIZE,
     "batch_size": BATCH_SIZE,
     "accumulate": ACCUMULATE,
@@ -463,6 +465,7 @@ wandb_logger.experiment.config.update({
     "feature_size": FEATURE_SIZE,
     "use_ssl_pretrained": USE_SSL_PRETRAINED,
     "use_checkpoint": USE_CHECKPOINT,
+    "use_v2": USE_V2,
     "label_smoothing": LABEL_SMOOTHING,
 })
 
@@ -512,9 +515,9 @@ else:
     print("Starting fresh training")
 
 print(f"\n{'='*60}")
-print(f"Kaggle Training - SwinUNETR {MODEL_INPUT_SIZE}³")
+print(f"Kaggle Training - SwinUNETR v2 {MODEL_INPUT_SIZE}³")
 print(f"{'='*60}")
-print(f"Model:       SwinUNETR (SSL pretrained)")
+print(f"Model:       SwinUNETR v2 (SSL pretrained)")
 print(f"Feature:     {FEATURE_SIZE}")
 print(f"Input:       {MODEL_INPUT_SIZE}³")
 print(f"Batch:       {BATCH_SIZE} x {ACCUMULATE} = {BATCH_SIZE * ACCUMULATE}")
