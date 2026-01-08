@@ -28,33 +28,27 @@ Success could unlock works of philosophy, poetry, and history that haven't been 
 ## Commands
 
 ```bash
-# Training (SegResNetDS, 160³, Deep Supervision)
-cd src
-python train.py --name my_experiment --offline
+# Training (两种方式)
+cd src/scripts
+python train.py --name my_experiment --offline    # 160³ 全图训练
+python train_patch.py                              # Patch 训练 (nnUNet 风格)
 
 # Debug mode (2 batches for quick testing)
 python train.py --debug
 
 # Evaluation on validation set with full metrics
-python ./scripts/evaluate.py
+python evaluate.py
 
 # Post-process parameter search (rm_small, opening)
-python ./scripts/postprocess_eval.py
+python postprocess_eval.py
 
-# Inference for submission (dual-GPU with TTA)
-cd scripts
-python inference.py  # Configure USE_KAGGLE, USE_DUAL_GPU inside script
-
-# Visualization (optional diagnostic tools)
-cd scripts/visualization
-python visualize_multiscale.py      # SegResNetDS multi-scale outputs
-python visualize_fragmentation.py   # Most fragmented samples
-python visualize_dropout.py         # CoarseDropout effects
+# Inference for submission (两种方式)
+python inference.py        # 全图推理 (下采样到 160³)
+python inference_patch.py  # 滑窗推理 (原始分辨率, 160³ patch)
 
 # Data preprocessing (resize + distance maps)
 cd src
 python -m data.preprocess --size 160 --data_dir ../data/npy_320 --output_dir ../data/npy_160
-python -m data.preprocess --size 256 --data_dir ../data/npy_320 --output_dir ../data/npy_256
 
 # Install metric library
 cd metrics/topological-metrics-kaggle && pip install -e .
@@ -65,15 +59,15 @@ cd metrics/topological-metrics-kaggle && pip install -e .
 ```
 src/
 ├── scripts/
-│   ├── train.py              # Entry point + VesuviusModule (Lightning), SegResNetDS training
-│   ├── evaluate.py           # Full evaluation (TopoScore, SurfaceDice, VOI) on validation set
-│   ├── postprocess_eval.py   # Grid search for post-processing params (rm_small, opening)
-│   ├── inference.py          # Dual-GPU inference with TTA, submission generation
-│   ├── visualize_predictions.py  # Validation set visualization (8 samples)
-│   └── visualization/        # Optional diagnostic tools
-│       ├── visualize_multiscale.py     # Multi-scale output diagnosis
-│       ├── visualize_fragmentation.py  # Fragmentation analysis
-│       └── visualize_dropout.py        # Augmentation effect check
+│   ├── train.py              # 160³ 全图训练 (Lightning)
+│   ├── train_patch.py        # Patch 训练 (nnUNet 风格, 原始分辨率)
+│   ├── inference.py          # 全图推理 (下采样 + TTA)
+│   ├── inference_patch.py    # 滑窗推理 (160³ patch, 50% overlap, 高斯加权)
+│   ├── evaluate.py           # 验证集评估 (TopoScore, SurfaceDice, VOI)
+│   ├── postprocess_eval.py   # 后处理参数搜索
+│   └── export/               # 导出工具
+│       ├── export_patch_pred.py
+│       └── export_predictions_for_3d_view.py
 ├── core/
 │   ├── models.py             # Model factory: SegResNet, SegResNetDS, UNet, SwinUNETR
 │   ├── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
@@ -403,34 +397,39 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 - **TopoScore 是瓶颈**: 0.16-0.25，SurfaceDice 已较好 (0.87+)
 - **最佳阈值**: 0.6 (Score=0.5629)
 
-## Inference Strategy (`src/scripts/inference.py`)
+## Inference Strategy
 
-**Test-Time Augmentation (TTA)**:
-- 8 flip combinations (z, y, x axes)
-- No rotation (nearest interpolation causes label jaggedness)
-- Average predictions after reversing flips
+### 全图推理 (`inference.py`)
+- 下采样到 160³ → 模型推理 → 上采样回原始分辨率
+- 8-flip TTA (z, y, x 轴组合)
+- 双卡并行 (ThreadPoolExecutor)
+- 适用于: 快速推理，显存受限场景
 
-**Dual-GPU inference**:
-- Splits test files between GPU0 and GPU1
-- ThreadPoolExecutor with 2 workers
-- Each GPU processes its batch independently
+### 滑窗推理 (`inference_patch.py`)
+- 原始分辨率滑窗 (160³ patch, 50% overlap)
+- 高斯加权融合
+- 2-flip TTA (原始 + flip x)
+- GPU 推理 + CPU 累加 (避免显存碎片)
+- 适用于: 高精度推理，Kaggle 提交
 
 **Configuration** (modify in script):
 - `USE_KAGGLE`: True for Kaggle paths, False for local
 - `USE_DUAL_GPU`: Enable/disable parallel processing
 - `TTA_ENABLED`: Enable/disable test-time augmentation
 - `THRESHOLD`: Binarization threshold (default 0.5)
+- `PATCH_BATCH_SIZE`: Batch size for patch inference (default 6 for T4)
 
 ## Key File Locations
 
 | File | Responsibility |
 |------|-----------------|
-| `scripts/train.py` | Entry point, VesuviusModule, SegResNetDS training with Deep Supervision |
-| `scripts/evaluate.py` | Full offline validation (TopoScore, SurfaceDice@τ, VOI) on validation set |
-| `scripts/postprocess_eval.py` | Grid search for rm_small and opening parameters |
-| `scripts/inference.py` | TTA, dual-GPU inference, submission.zip generation |
-| `scripts/visualize_predictions.py` | Validation set visualization (8 samples) |
-| `scripts/visualization/` | Optional diagnostic tools (multiscale, fragmentation, dropout) |
+| `scripts/train.py` | 160³ 全图训练 (Lightning) |
+| `scripts/train_patch.py` | Patch 训练 (nnUNet 风格) |
+| `scripts/inference.py` | 全图推理 (下采样 + TTA) |
+| `scripts/inference_patch.py` | 滑窗推理 (160³ patch, 高斯加权) |
+| `scripts/evaluate.py` | 验证集评估 (TopoScore, SurfaceDice, VOI) |
+| `scripts/postprocess_eval.py` | 后处理参数搜索 |
+| `scripts/export/` | 导出工具 (3D 视图, patch 预测) |
 | `core/models.py` | Model factory (SegResNetDS, SegResNet, UNet, SwinUNETR) |
 | `data/dataset.py` | Dataset, DataModule, GPU augmentation pipeline |
 | `losses/combined.py` | TverskyLoss (α=0.5, β=0.5) + DiceCELoss |
@@ -464,58 +463,31 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 
 ### Run full evaluation with all metrics
 ```bash
-cd src
-python ./scripts/evaluate.py
+cd src/scripts
+python evaluate.py
 ```
-Computes TopoScore, SurfaceDice@τ, VOI, and Dice on validation set using parallel metrics (8 workers × 8 EDT threads).
+Computes TopoScore, SurfaceDice@τ, VOI, and Dice on validation set.
 
 ### Search for optimal post-processing parameters
 ```bash
-cd src
-python ./scripts/postprocess_eval.py
+cd src/scripts
+python postprocess_eval.py
 ```
-Grid search over `rm_small` (100, 500) and `opening_iter` (1, 2) configurations. Outputs best parameters and improvement over baseline.
-
-### Visualize validation predictions
-```bash
-cd src
-python ./scripts/visualize_predictions.py
-```
-Generates visualizations for first 8 validation samples with metrics overlays.
-
-### Diagnostic visualization tools
-```bash
-cd src/scripts/visualization
-
-# Multi-scale outputs from SegResNetDS
-python visualize_multiscale.py
-
-# Most fragmented samples (high CC count)
-python visualize_fragmentation.py
-
-# CoarseDropout augmentation effects
-python visualize_dropout.py
-```
+Grid search over `rm_small` and `opening_iter` configurations.
 
 ### Experiment with new augmentation
 1. Modify `_get_train_transforms()` in `src/data/dataset.py`
 2. Train with `python train.py --name aug_experiment --offline`
-3. Evaluate with `python ./scripts/evaluate.py`
+3. Evaluate with `python evaluate.py`
 
 ### Try different model
 1. Change `MODEL_NAME` in `src/scripts/train.py` to "segresnet", "unet", or "swinunetr"
 2. Adjust `INIT_FILTERS` if needed
 3. Train and compare metrics via `evaluate.py`
 
-### Tune post-processing threshold
-1. After training, modify `THRESHOLD` in `evaluate.py`
-2. Try different thresholds (0.3, 0.5, 0.6, 0.75)
-3. Compare TopoScore vs SurfaceDice vs VOI for each threshold
-
 ### Debug training issues
 1. Use `--debug` flag to run 2 batches only
 2. Check logs in `logs/` directory
-3. Use visualization tools to inspect outputs
 
 ## Submission Format
 
@@ -775,18 +747,6 @@ MT.RandRotate90d(..., spatial_axes=(1, 2))  # xy 平面内旋转
 **Core**: `pytorch_lightning`, `monai`, `torch`, `numpy`, `scipy`, `tifffile`, `wandb`
 **Metrics**: `edt`, `surface-distance`, `topometrics` (install from `metrics/topological-metrics-kaggle`)
 **System**: GPU with CUDA, 24+ GB VRAM (RTX 4090), 8+ CPU cores
-
-## 分析脚本 (未跟踪)
-
-`src/scripts/` 下的临时分析脚本：
-
-| 脚本 | 用途 |
-|------|------|
-| `analyze_fp_fn.py` | 分析 FP/FN 比例和 VOI_split/merge |
-| `analyze_threshold.py` | 测试不同阈值对指标的影响 |
-| `analyze_thickness.py` | 分析 GT 和预测的厚度、CC 数量 |
-| `export_predictions_for_3d_view.py` | 导出预测结果供 3D 查看 |
-| `visualize_augmentation.py` | 可视化数据增强效果 |
 
 ## 用户偏好与约定
 

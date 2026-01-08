@@ -1,55 +1,88 @@
 #!/usr/bin/env python3
 """
-推理脚本 - 双 GPU 并行 + 手动环境配置
+推理脚本 - 多 Checkpoint 集成 (分批处理版)
 
-配置参数（顶部修改）:
-- USE_KAGGLE: True/False
-- USE_TRAIN_FOR_TEST: True=用train测试, False=用test提交
-- USE_DUAL_GPU: True=双卡并行, False=单卡
+策略 A: 同训练多 epoch 集成 + 分批内存管理
+- 分批处理：将样本分成多个批次，避免内存爆炸
+- 批内缓存：每批内 image_t 只读取一次，3个模型共用
+- 即时保存：每批处理完立即保存结果，释放内存
+
+流程:
+┌─────────────────────────────────────────────────────────────┐
+│ Batch 1 (samples 0~B-1):                                    │
+│   ├── 读取 B 个 TIFF → 预处理 → 缓存 image_t               │
+│   ├── Model_1 处理 → prob_sum += prob                       │
+│   ├── Model_2 处理 → prob_sum += prob                       │
+│   ├── Model_3 处理 → prob_sum += prob                       │
+│   ├── 平均 → 后处理 → 保存 B 个 TIFF                       │
+│   └── 释放 batch 内存                                       │
+│ Batch 2, 3, ... 重复                                        │
+└─────────────────────────────────────────────────────────────┘
+
+显存: 单模型推理 (~3GB) - 与原版相同
+CPU内存: B × 160MB (B=批次大小，可控)
+模型加载: 3 × num_batches 次 (trade-off for memory safety)
 """
 
 import os
 import sys
+import gc
+import math
 import zipfile
 from pathlib import Path
-from typing import Tuple, List
+from typing import Tuple, List, Dict, Optional
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-# Optional dependency used for fast connected-component filtering on CPU.
-# The user requested this postprocess to be enabled by default; fail loudly if SciPy is unavailable.
 try:
     from scipy import ndimage
     from scipy.ndimage import generate_binary_structure
-except Exception as e:  # pragma: no cover
+except Exception as e:
     ndimage = None
     generate_binary_structure = None
     _SCIPY_IMPORT_ERROR = e
 
 # ==================== 手动配置 (修改这里!) ====================
 USE_KAGGLE = True              # True=Kaggle环境, False=本地
-USE_TRAIN_FOR_TEST = False    # True=用train测试(多样本), False=用test提交
-USE_DUAL_GPU = True            # True=双GPU并行, False=单GPU
+USE_TRAIN_FOR_TEST = True      # True=用train测试(多样本), False=用test提交
+USE_DUAL_GPU = True            # True=双卡并行, False=单卡
 
-# ==================== 后处理 (默认关闭) ====================
-# 与 src/scripts/postprocess_eval.py 的 rm_small_100 对齐：
-# 在阈值二值化后、resize 回原始尺寸前，移除体素数 < min_size 的 26-连通分量。
+# ==================== 内存配置 ====================
+TOTAL_MEMORY_GB = 30.0         # Kaggle 总 RAM
+MEMORY_MARGIN_GB = 10.0        # 预留给模型、CUDA、系统等
+PER_SAMPLE_MB = 60             # 每样本估计内存 (实测: 31.3MB, 留余量)
+
+# ==================== 集成配置 ====================
+# 策略 A: 同训练多 epoch 集成
+KAGGLE_ENSEMBLE_CHECKPOINTS = [
+    "/kaggle/input/segresnet-ds-focal/pytorch/default/1/checkpoints/epoch_262_dice_0.5388.ckpt",
+    "/kaggle/input/segresnet-ds-focal/pytorch/default/1/checkpoints/epoch_263_dice_0.5398.ckpt",
+    "/kaggle/input/segresnet-ds-focal/pytorch/default/1/checkpoints/epoch_275_dice_0.5387.ckpt",
+]
+
+LOCAL_ENSEMBLE_CHECKPOINTS = [
+    "../logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_262_dice_0.5388.ckpt",
+    "../logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_263_dice_0.5398.ckpt",
+    "../logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_275_dice_0.5387.ckpt",
+]
+
+MODEL_NAME = "segresnetds"
+INIT_FILTERS = 32
+# ==============================================================
+
+# ==================== 后处理 ====================
 POSTPROCESS_RM_SMALL = False
 POSTPROCESS_MIN_SIZE = 100
 # ==========================================================
 
-# Kaggle checkpoint 路径 (上传后修改)
-KAGGLE_CHECKPOINT = "/kaggle/input/segresnet-160-baseaug/pytorch/default/7/epoch_198_dice_0.7435.ckpt"
-# ==============================================================
-
 # ==================== 自动路径配置 ====================
 if USE_KAGGLE:
-    print("🎯 Kaggle Environment")
+    print("Kaggle Environment")
     DATA_DIR = Path("/kaggle/input/vesuvius-challenge-surface-detection")
-    CHECKPOINT = KAGGLE_CHECKPOINT
+    ENSEMBLE_CHECKPOINTS = KAGGLE_ENSEMBLE_CHECKPOINTS
     OUTPUT_DIR = Path("/kaggle/working")
 
     if USE_TRAIN_FOR_TEST:
@@ -59,26 +92,22 @@ if USE_KAGGLE:
         print("   Mode: SUBMISSION (using test_images)")
         TEST_DIR = DATA_DIR / "test_images"
 
-    # 安装依赖
     os.system("pip install -q monai tifffile")
 else:
-    print("💻 Local Environment")
+    print("Local Environment")
     sys.path.insert(0, str(Path(__file__).parent.parent))
     DATA_DIR = Path("../data")
-    CHECKPOINT = "../logs/segresnet_seqsplit_1210_1621/checkpoints/epoch_153_dice_0.7368.ckpt"
+    ENSEMBLE_CHECKPOINTS = LOCAL_ENSEMBLE_CHECKPOINTS
     TEST_DIR = DATA_DIR / "npy_160" / "images"
     OUTPUT_DIR = Path("../outputs/inference")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# ==================== 训练配置 ====================
+# ==================== 推理配置 ====================
 MODEL_INPUT_SIZE = (160, 160, 160)
 TTA_ENABLED = True
-TTA_BATCH_SIZE = 8
 THRESHOLD = 0.5
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # ================================================
 
-# Import dependencies
 try:
     import tifffile
 except ImportError:
@@ -90,7 +119,7 @@ if not USE_KAGGLE:
 else:
     from monai.networks.nets import SegResNet, SegResNetDS
 
-    def build_model(name, in_channels, out_channels, init_filters, dropout_prob):
+    def build_model(name, in_channels, out_channels, init_filters, dropout_prob=0.2):
         if name == 'segresnet':
             return SegResNet(
                 spatial_dims=3,
@@ -126,7 +155,6 @@ def get_tta_transforms() -> List[Tuple[bool, bool, bool]]:
 
 
 def apply_flip(x: torch.Tensor, flip_z: bool, flip_y: bool, flip_x: bool) -> torch.Tensor:
-    """应用翻转 (x: (C, D, H, W))"""
     if flip_z:
         x = torch.flip(x, dims=[1])
     if flip_y:
@@ -137,7 +165,6 @@ def apply_flip(x: torch.Tensor, flip_z: bool, flip_y: bool, flip_x: bool) -> tor
 
 
 def create_tta_batch(image: torch.Tensor) -> torch.Tensor:
-    """生成 TTA batch (8, 1, D, H, W)"""
     transforms = get_tta_transforms()
     tta_images = []
     for flip_z, flip_y, flip_x in transforms:
@@ -147,7 +174,6 @@ def create_tta_batch(image: torch.Tensor) -> torch.Tensor:
 
 
 def reverse_tta_batch(probs: torch.Tensor) -> torch.Tensor:
-    """反转 TTA 预测 (8, D, H, W) -> (8, D, H, W)"""
     transforms = get_tta_transforms()
     reversed_probs = []
     for i, (flip_z, flip_y, flip_x) in enumerate(transforms):
@@ -158,7 +184,6 @@ def reverse_tta_batch(probs: torch.Tensor) -> torch.Tensor:
 
 
 def load_volume(path: Path) -> np.ndarray:
-    """加载体积数据"""
     if path.suffix == '.npy':
         return np.load(path)
     elif path.suffix == '.npz':
@@ -171,41 +196,47 @@ def load_volume(path: Path) -> np.ndarray:
 
 
 def remove_small_components(mask: np.ndarray, min_size: int) -> np.ndarray:
-    """移除小于 min_size 的 3D 26-连通分量（mask: uint8/bool, shape=(D,H,W)）。
-
-    注意：min_size 的单位是“当前 mask 分辨率下的体素数”，本脚本默认在 MODEL_INPUT_SIZE 上应用。
-    """
     if min_size <= 0:
         return mask
+    if ndimage is None or generate_binary_structure is None:
+        raise ImportError(f"SciPy required: {_SCIPY_IMPORT_ERROR!r}")
 
-    if ndimage is None or generate_binary_structure is None:  # pragma: no cover
-        raise ImportError(
-            "SciPy is required for POSTPROCESS_RM_SMALL, but could not be imported. "
-            f"Original import error: {_SCIPY_IMPORT_ERROR!r}"
-        )
-
-    # 26-连通：与 postprocess_eval.py 保持一致
     struct = generate_binary_structure(3, 3)
     labeled, n_components = ndimage.label(mask.astype(bool), structure=struct)
     if n_components == 0:
         return mask
 
-    # bincount 比 python 循环更快；label=0 是背景
     sizes = np.bincount(labeled.ravel())
     keep = sizes >= min_size
     keep[0] = False
     return keep[labeled].astype(mask.dtype)
 
 
-def inference_single(
-    model: torch.nn.Module,
-    image_path: Path,
-    original_shape: Tuple[int, int, int],
-    device: str = "cuda",
-) -> np.ndarray:
-    """单样本推理 (含 TTA)"""
-    # 1. 加载 & 预处理
+def load_single_model(ckpt_path: str, device: str) -> torch.nn.Module:
+    """加载单个模型到指定设备"""
+    checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+
+    model = build_model(
+        name=MODEL_NAME,
+        in_channels=1,
+        out_channels=2,
+        init_filters=INIT_FILTERS,
+    )
+
+    state_dict = {k.replace('model.', ''): v
+                  for k, v in checkpoint['state_dict'].items()
+                  if k.startswith('model.')}
+    model.load_state_dict(state_dict)
+    model = model.to(device)
+    model.eval()
+    return model
+
+
+def preprocess_image(image_path: Path) -> Tuple[torch.Tensor, Tuple[int, int, int]]:
+    """预处理图像，返回 (image_tensor, original_shape)"""
     image = load_volume(image_path)
+    original_shape = image.shape if image.ndim == 3 else image.shape[1:]
+
     if image.ndim == 3:
         image_t = torch.from_numpy(image).float().div(255.0).unsqueeze(0)
     elif image.ndim == 4 and image.shape[0] == 1:
@@ -213,7 +244,6 @@ def inference_single(
     else:
         raise ValueError(f"Unexpected shape: {image.shape}")
 
-    # Resize 到 model input size
     image_t = F.interpolate(
         image_t.unsqueeze(0),
         size=MODEL_INPUT_SIZE,
@@ -221,198 +251,322 @@ def inference_single(
         align_corners=False,
     ).squeeze(0)
 
-    # 2. TTA
+    return image_t, original_shape
+
+
+def inference_single_sample(
+    model: torch.nn.Module,
+    image_t: torch.Tensor,
+    device: str,
+) -> np.ndarray:
+    """单模型单样本推理 (含 TTA)，返回 CPU numpy 概率图"""
     if TTA_ENABLED:
         tta_batch = create_tta_batch(image_t)
     else:
         tta_batch = image_t.unsqueeze(0)
 
-    # 3. Batch 推理
     tta_batch = tta_batch.to(device)
+
     with torch.no_grad():
         with torch.amp.autocast('cuda'):
             logits = model(tta_batch)
-            # SegResNetDS 返回 list，取第一个（原分辨率输出）
             if isinstance(logits, list):
                 logits = logits[0]
             probs = torch.softmax(logits, dim=1)[:, 1]
 
-    # 4. 反转 TTA + 平均
     if TTA_ENABLED:
         probs_aligned = reverse_tta_batch(probs)
         prob_avg = probs_aligned.mean(dim=0)
     else:
         prob_avg = probs[0]
 
-    # 5. 先二值化
-    pred_small = (prob_avg > THRESHOLD).byte()
+    return prob_avg.cpu().numpy()
 
-    # 5.1 后处理：rm_small_100（在模型输出分辨率上做，和 postprocess_eval.py 对齐）
+
+def finalize_prediction(
+    prob_sum: np.ndarray,
+    num_models: int,
+    original_shape: Tuple[int, int, int],
+) -> np.ndarray:
+    """最终处理：平均 → 二值化 → 后处理 → resize"""
+    prob_avg = prob_sum / num_models
+    pred_small = (prob_avg > THRESHOLD).astype(np.uint8)
+
     if POSTPROCESS_RM_SMALL and POSTPROCESS_MIN_SIZE > 0:
-        pred_small_np = pred_small.detach().to("cpu").numpy()
-        pred_small_np = remove_small_components(pred_small_np, POSTPROCESS_MIN_SIZE)
-        pred_small = torch.from_numpy(pred_small_np).to(device=device).byte()
+        pred_small = remove_small_components(pred_small, POSTPROCESS_MIN_SIZE)
 
-    # 6. Resize 回原始尺寸 (trilinear)
+    # Resize 回原始尺寸
+    pred_t = torch.from_numpy(pred_small).float().unsqueeze(0).unsqueeze(0)
     pred = F.interpolate(
-        pred_small.unsqueeze(0).unsqueeze(0).float(),
+        pred_t,
         size=original_shape,
         mode='trilinear',
         align_corners=False,
     ).squeeze(0).squeeze(0)
-    pred = (pred > 0.5).byte().cpu().numpy()  # 重新二值化
+    pred = (pred > 0.5).byte().numpy()
 
     return pred
 
 
+def calculate_batch_size(
+    available_memory_gb: float,
+    per_sample_mb: float = PER_SAMPLE_MB,
+) -> int:
+    """
+    计算安全的批次大小
+
+    Args:
+        available_memory_gb: 可用于数据的内存 (已扣除 margin)
+        per_sample_mb: 每样本估计内存
+
+    Returns:
+        安全的批次大小
+    """
+    batch_size = int(available_memory_gb * 1024 / per_sample_mb)
+    return max(1, batch_size)
+
+
+def get_memory_usage_gb() -> float:
+    """获取当前进程内存使用 (GB)"""
+    try:
+        import psutil
+        process = psutil.Process(os.getpid())
+        return process.memory_info().rss / (1024 ** 3)
+    except ImportError:
+        return -1.0
+
+
+def run_ensemble_single_gpu(
+    test_files: List[Path],
+    checkpoints: List[str],
+    device: str = "cuda:0",
+    output_dir: Optional[Path] = None,
+    available_memory_gb: float = None,
+) -> List[Tuple[str, np.ndarray]]:
+    """
+    单 GPU 集成推理：分批处理 + 批内缓存
+
+    Args:
+        test_files: 测试文件列表
+        checkpoints: checkpoint 路径列表
+        device: GPU 设备
+        output_dir: 输出目录 (如果提供，则即时保存)
+        available_memory_gb: 该线程可用的内存
+
+    Returns:
+        [(frag_id, pred_mask), ...] 结果列表
+    """
+    if available_memory_gb is None:
+        available_memory_gb = TOTAL_MEMORY_GB - MEMORY_MARGIN_GB
+
+    num_models = len(checkpoints)
+    num_samples = len(test_files)
+    batch_size = calculate_batch_size(available_memory_gb)
+    num_batches = math.ceil(num_samples / batch_size)
+
+    print(f"[{device}] Batch processing config:")
+    print(f"  Total samples: {num_samples}")
+    print(f"  Batch size: {batch_size}")
+    print(f"  Num batches: {num_batches}")
+    print(f"  Available memory: {available_memory_gb}GB")
+
+    all_results = []
+
+    # 分批处理
+    for batch_idx in range(num_batches):
+        start_idx = batch_idx * batch_size
+        end_idx = min(start_idx + batch_size, num_samples)
+        batch_files = test_files[start_idx:end_idx]
+
+        mem_before = get_memory_usage_gb()
+        print(f"\n[{device}] {'='*40}")
+        print(f"[{device}] Batch {batch_idx+1}/{num_batches}: samples {start_idx}-{end_idx-1} ({len(batch_files)} files)")
+        print(f"[{device}] Memory before: {mem_before:.1f}GB")
+
+        # ========== 阶段 A: 预处理这批样本 ==========
+        batch_data: Dict[str, dict] = {}
+        for img_path in tqdm(batch_files, desc=f"[{device}] Preprocess", leave=False):
+            frag_id = img_path.stem
+            image_t, original_shape = preprocess_image(img_path)
+            batch_data[frag_id] = {
+                'image_t': image_t,  # 批内共用，只读取一次
+                'original_shape': original_shape,
+                'prob_sum': np.zeros(MODEL_INPUT_SIZE, dtype=np.float32),
+                'img_path': img_path,  # 保留路径用于错误信息
+            }
+
+        # ========== 阶段 B: 3个模型依次处理 ==========
+        for ckpt_idx, ckpt_path in enumerate(checkpoints):
+            ckpt_name = Path(ckpt_path).stem
+            print(f"  [{device}] [{ckpt_idx+1}/{num_models}] {ckpt_name}")
+
+            model = load_single_model(ckpt_path, device)
+
+            for frag_id, data in tqdm(batch_data.items(), desc=f"[{device}] Model {ckpt_idx+1}", leave=False):
+                prob = inference_single_sample(model, data['image_t'], device)
+                data['prob_sum'] += prob
+
+            # 释放模型
+            del model
+            torch.cuda.empty_cache()
+
+        # ========== 阶段 C: 保存这批结果 ==========
+        for frag_id, data in batch_data.items():
+            pred = finalize_prediction(
+                data['prob_sum'],
+                num_models,
+                data['original_shape'],
+            )
+            all_results.append((frag_id, pred))
+
+            # 即时保存 (如果提供了输出目录)
+            if output_dir is not None:
+                output_path = output_dir / f"{frag_id}.tif"
+                tifffile.imwrite(str(output_path), pred)
+
+        # ========== 阶段 D: 释放这批内存 ==========
+        del batch_data
+        gc.collect()
+
+        mem_after = get_memory_usage_gb()
+        print(f"  [{device}] Batch done. Memory: {mem_before:.1f}GB → {mem_after:.1f}GB")
+
+    return all_results
+
+
+def run_ensemble_dual_gpu(
+    test_files: List[Path],
+    checkpoints: List[str],
+    output_dir: Optional[Path] = None,
+) -> List[Tuple[str, np.ndarray]]:
+    """
+    双 GPU 集成推理：每个 GPU 独立处理一半样本
+
+    内存分配:
+        总可用 = TOTAL_MEMORY_GB - MEMORY_MARGIN_GB
+        每卡可用 = 总可用 / 2
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    mid = len(test_files) // 2
+    files_gpu0 = test_files[:mid]
+    files_gpu1 = test_files[mid:]
+
+    # 双卡并行，每卡分一半可用内存
+    total_available = TOTAL_MEMORY_GB - MEMORY_MARGIN_GB
+    per_gpu_available = total_available / 2
+
+    print(f"Dual GPU mode:")
+    print(f"  GPU0: {len(files_gpu0)} samples")
+    print(f"  GPU1: {len(files_gpu1)} samples")
+    print(f"  Total available: {total_available}GB")
+    print(f"  Per-GPU available: {per_gpu_available}GB")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future0 = executor.submit(
+            run_ensemble_single_gpu,
+            files_gpu0,
+            checkpoints,
+            "cuda:0",
+            output_dir,
+            per_gpu_available,
+        )
+        future1 = executor.submit(
+            run_ensemble_single_gpu,
+            files_gpu1,
+            checkpoints,
+            "cuda:1",
+            output_dir,
+            per_gpu_available,
+        )
+
+        results0 = future0.result()
+        results1 = future1.result()
+
+    return results0 + results1
+
+
 def main():
     print("="*60)
-    print("🔮 Inference Script")
+    print("Ensemble Inference (Batched Memory Management)")
     print("="*60)
     print(f"Environment: {'Kaggle' if USE_KAGGLE else 'Local'}")
     print(f"Mode: {'Train Test' if USE_TRAIN_FOR_TEST else 'Submission'}")
-    print(f"GPU Mode: {'Dual GPU' if USE_DUAL_GPU else 'Single GPU'}")
-    print(f"Test Dir: {TEST_DIR}")
+    print(f"Dual GPU: {USE_DUAL_GPU}")
     print(f"TTA: {TTA_ENABLED}")
+    print(f"Ensemble: {len(ENSEMBLE_CHECKPOINTS)} checkpoints")
+    for i, ckpt in enumerate(ENSEMBLE_CHECKPOINTS):
+        print(f"  [{i+1}] {Path(ckpt).name}")
     print("="*60)
 
-    # 1. 加载模型
-    print("\n📥 Loading model...")
-    checkpoint = torch.load(CHECKPOINT, map_location='cpu', weights_only=False)
-    hparams = checkpoint.get('hyper_parameters', {})
-
-    model = build_model(
-        name='segresnetds',
-        in_channels=1,
-        out_channels=2,
-        init_filters=hparams.get('init_filters', 32),
-        dropout_prob=hparams.get('dropout_prob', 0.2),
+    # 查找测试文件
+    print(f"\nScanning test files from {TEST_DIR}...")
+    test_files = sorted(
+        list(TEST_DIR.glob("*.tif")) +
+        list(TEST_DIR.glob("*.npy")) +
+        list(TEST_DIR.glob("*.npz"))
     )
 
-    state_dict = {k.replace('model.', ''): v for k, v in checkpoint['state_dict'].items() if k.startswith('model.')}
-    model.load_state_dict(state_dict)
-    model.eval()
-
-    # 双 GPU 处理
-    if USE_DUAL_GPU and torch.cuda.device_count() >= 2:
-        print(f"✅ Using 2 GPUs: cuda:0 and cuda:1")
-
-        # GPU0 模型
-        model_gpu0 = model.to("cuda:0")
-
-        # GPU1 模型 - 重新构建避免 CPU deepcopy
-        model_gpu1 = build_model(
-            name='segresnetds',
-            in_channels=1,
-            out_channels=2,
-            init_filters=hparams.get('init_filters', 32),
-            dropout_prob=hparams.get('dropout_prob', 0.2),
-        )
-        model_gpu1.load_state_dict(model.state_dict())
-        model_gpu1 = model_gpu1.to("cuda:1")
-        model_gpu1.eval()
-    else:
-        if USE_DUAL_GPU:
-            print(f"⚠️  Only {torch.cuda.device_count()} GPU available, using single GPU")
-        model_gpu0 = model.to("cuda:0")
-        model_gpu1 = None
-
-    # 2. 查找测试文件
-    print(f"\n📂 Scanning test files...")
-    test_files = sorted(list(TEST_DIR.glob("*.tif")) +
-                       list(TEST_DIR.glob("*.npy")) +
-                       list(TEST_DIR.glob("*.npz")))
-
     if not test_files:
-        print("❌ No test files found!")
+        print("No test files found!")
         return
 
-    print(f"✅ Found {len(test_files)} files")
+    print(f"Found {len(test_files)} files")
 
-    # 测试模式：只处理前 50 个
-    if USE_TRAIN_FOR_TEST and len(test_files) > 50:
-        print(f"⚠️  Test mode: processing first 50 samples only")
-        test_files = test_files[:50]
+    # 限制处理数量
+    if USE_TRAIN_FOR_TEST and len(test_files) > 500:
+        print(f"Test mode: limiting to 500 samples")
+        test_files = test_files[:500]
 
-    # 本地环境：只处理前 6 个
     if not USE_KAGGLE and len(test_files) > 6:
-        print(f"⚠️  Local mode: processing first 6 files only")
+        print(f"Local mode: limiting to 6 samples")
         test_files = test_files[:6]
 
-    # 3. 双 GPU 推理
-    print(f"\n🚀 Processing {len(test_files)} volumes...")
-    predictions = []
-
-    if model_gpu1 is not None:
-        # 双 GPU 并行
-        from concurrent.futures import ThreadPoolExecutor
-
-        def process_on_gpu(gpu_id, files):
-            """在指定 GPU 上处理文件列表"""
-            model = model_gpu0 if gpu_id == 0 else model_gpu1
-            device = f"cuda:{gpu_id}"
-            results = []
-
-            # 添加进度条
-            pbar = tqdm(files, desc=f"GPU{gpu_id}", position=gpu_id, leave=True)
-            for img_path in pbar:
-                frag_id = img_path.stem
-                pbar.set_postfix({"file": frag_id[:12]})
-
-                vol = load_volume(img_path)
-                original_shape = vol.shape if vol.ndim == 3 else vol.shape[1:]
-
-                pred = inference_single(model, img_path, original_shape, device)
-                results.append((frag_id, pred))
-
-                # 清理内存
-                del vol
-                import gc
-                gc.collect()
-
-            return results
-
-        # 分配任务
-        mid = len(test_files) // 2
-        files_gpu0 = test_files[:mid]
-        files_gpu1 = test_files[mid:]
-
-        print(f"   GPU0: {len(files_gpu0)} samples")
-        print(f"   GPU1: {len(files_gpu1)} samples")
-        print(f"   Total: {len(test_files)} samples")
-        print()
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            future0 = executor.submit(process_on_gpu, 0, files_gpu0)
-            future1 = executor.submit(process_on_gpu, 1, files_gpu1)
-
-            results0 = future0.result()
-            results1 = future1.result()
-
-        all_results = results0 + results1
+    # 内存管理信息
+    total_available = TOTAL_MEMORY_GB - MEMORY_MARGIN_GB
+    if USE_DUAL_GPU and torch.cuda.device_count() >= 2:
+        per_gpu_available = total_available / 2
     else:
-        # 单 GPU
-        all_results = []
-        for img_path in tqdm(test_files, desc="Inference"):
-            frag_id = img_path.stem
-            vol = load_volume(img_path)
-            original_shape = vol.shape if vol.ndim == 3 else vol.shape[1:]
+        per_gpu_available = total_available
 
-            pred = inference_single(model_gpu0, img_path, original_shape, "cuda:0")
-            all_results.append((frag_id, pred))
+    batch_size = calculate_batch_size(per_gpu_available)
+    num_batches = math.ceil(len(test_files) / batch_size)
+    peak_mem_estimate = batch_size * PER_SAMPLE_MB / 1024
 
-    # 4. 保存
-    print(f"\n💾 Saving predictions...")
-    for frag_id, pred in tqdm(all_results, desc="Saving"):
+    print(f"\nMemory management:")
+    print(f"  Total RAM: {TOTAL_MEMORY_GB}GB, Margin: {MEMORY_MARGIN_GB}GB")
+    print(f"  Available: {total_available}GB")
+    if USE_DUAL_GPU and torch.cuda.device_count() >= 2:
+        print(f"  Per-GPU available: {per_gpu_available}GB (dual GPU)")
+    print(f"  Batch size: {batch_size} samples")
+    print(f"  Num batches: {num_batches}")
+    print(f"  Est. peak per batch: {peak_mem_estimate:.1f}GB")
+
+    # 运行集成推理
+    if USE_DUAL_GPU and torch.cuda.device_count() >= 2:
+        print(f"\nUsing 2 GPUs")
+        all_results = run_ensemble_dual_gpu(test_files, ENSEMBLE_CHECKPOINTS, OUTPUT_DIR)
+    else:
+        if USE_DUAL_GPU:
+            print(f"Only {torch.cuda.device_count()} GPU available")
+        print(f"\nUsing single GPU")
+        all_results = run_ensemble_single_gpu(test_files, ENSEMBLE_CHECKPOINTS, "cuda:0", OUTPUT_DIR)
+
+    # 保存结果 (如果没有在推理过程中即时保存)
+    print(f"\nVerifying {len(all_results)} predictions...")
+    predictions = []
+    for frag_id, pred in all_results:
         output_path = OUTPUT_DIR / f"{frag_id}.tif"
-        tifffile.imwrite(str(output_path), pred)
+        # 即时保存模式下文件已存在，否则现在保存
+        if not output_path.exists():
+            tifffile.imwrite(str(output_path), pred)
         predictions.append(output_path.name)
 
         if not USE_KAGGLE:
-            print(f"  {frag_id}: {pred.shape}, fg_ratio={pred.mean():.3f}")
+            print(f"  {frag_id}: {pred.shape}, fg_ratio={pred.mean():.4f}")
 
-    # 5. 打包
-    print(f"\n📦 Creating submission.zip...")
+    # 打包
+    print(f"\nCreating submission.zip...")
     zip_path = OUTPUT_DIR / "submission.zip"
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
         for filename in predictions:
@@ -421,9 +575,10 @@ def main():
             if USE_KAGGLE:
                 file_path.unlink()
 
-    print(f"✅ Submission saved: {zip_path}")
-    print(f"   Files: {len(predictions)}")
-    print(f"   Size: {zip_path.stat().st_size / 1024 / 1024:.1f} MB")
+    print(f"\nDone!")
+    print(f"  Submission: {zip_path}")
+    print(f"  Files: {len(predictions)}")
+    print(f"  Size: {zip_path.stat().st_size / 1024 / 1024:.1f} MB")
 
 
 if __name__ == "__main__":

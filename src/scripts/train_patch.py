@@ -43,18 +43,18 @@ DATA_DIR = "../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (128, 128, 128)  # 最小 volume 是 256³，所以 128 安全
+PATCH_SIZE = (160, 160, 160)  # 最小 volume 是 256³，160 安全
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 400  # 每 epoch 的迭代次数
-NUM_EPOCHS = 500
+NUM_EPOCHS = 200
 BATCH_SIZE = 4
 ACCUMULATE_GRAD_BATCHES = 10  # effective batch = 40
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
-WARMUP_EPOCHS = 20  # 对齐原版
+WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 
@@ -63,7 +63,7 @@ EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
 # 模型 (对齐原版)
-INIT_FILTERS = 36  # 36 用于 patch 实验，48 是刚刚的实验
+INIT_FILTERS = 32  # MONAI 默认
 DS_DEPTH = 3
 DS_WEIGHTS = [1.0, 0.5, 0.25]
 
@@ -381,9 +381,13 @@ class PatchDataModule(pl.LightningDataModule):
         images, labels = batch
         device = self.trainer.strategy.root_device
 
-        # numpy -> tensor
-        images = torch.from_numpy(images).float().to(device)
-        labels = torch.from_numpy(labels).to(device)
+        # 处理 numpy/tensor 兼容 (num_workers>0 时 DataLoader 自动转 Tensor)
+        if isinstance(images, np.ndarray):
+            images = torch.from_numpy(images).float().to(device)
+            labels = torch.from_numpy(labels).to(device)
+        else:
+            images = images.float().to(device)
+            labels = labels.to(device)
 
         if self.trainer.training:
             # 逐样本增强
@@ -503,7 +507,7 @@ class VesuviusPatchModule(pl.LightningModule):
             optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
         )
         cosine_scheduler = CosineAnnealingLR(
-            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=1e-6
+            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=1e-7
         )
         scheduler = SequentialLR(
             optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[WARMUP_EPOCHS]
