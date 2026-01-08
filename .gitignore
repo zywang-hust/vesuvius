@@ -7,6 +7,7 @@
 src/logs/
 logs/
 *.ckpt
+*.pth
 wandb/
 
 # Python
@@ -29,3 +30,8 @@ outputs/
 nnUNet/
 metrics/
 visualizations/
+
+# Local experiment exports / one-off scripts
+export_3d_view/
+export_hysteresis/
+task_inference_patch_*.sh

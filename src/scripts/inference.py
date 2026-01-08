@@ -76,6 +76,11 @@ INIT_FILTERS = 32
 # ==================== 后处理 ====================
 POSTPROCESS_RM_SMALL = False
 POSTPROCESS_MIN_SIZE = 100
+
+# Hysteresis Thresholding (已验证: t_high=0.7, t_low=0.5 提升 +1.25%)
+HYSTERESIS_ENABLED = True
+HYSTERESIS_HIGH = 0.7
+HYSTERESIS_LOW = 0.5
 # ==========================================================
 
 # ==================== 自动路径配置 ====================
@@ -212,6 +217,38 @@ def remove_small_components(mask: np.ndarray, min_size: int) -> np.ndarray:
     return keep[labeled].astype(mask.dtype)
 
 
+def apply_hysteresis_3d(prob: np.ndarray, t_high: float, t_low: float) -> np.ndarray:
+    """
+    3D Hysteresis Thresholding
+
+    Args:
+        prob: 概率图 [0, 1]
+        t_high: 高阈值（strong seeds）
+        t_low: 低阈值（weak candidates）
+
+    Returns:
+        二值 mask (uint8), 只包含与 strong seeds 连通的 weak 区域
+    """
+    if ndimage is None or generate_binary_structure is None:
+        raise ImportError(f"SciPy required for Hysteresis: {_SCIPY_IMPORT_ERROR!r}")
+
+    # Strong seeds 和 weak candidates
+    strong = prob > t_high
+    weak = prob > t_low
+
+    # 连通分量分析（26-连通）
+    struct = generate_binary_structure(3, 3)
+    labeled, n_components = ndimage.label(weak, structure=struct)
+
+    # 找出包含 strong seeds 的分量
+    strong_labels = set(np.unique(labeled[strong])) - {0}
+
+    # 只保留包含 strong seeds 的分量
+    result = np.isin(labeled, list(strong_labels))
+
+    return result.astype(np.uint8)
+
+
 def load_single_model(ckpt_path: str, device: str) -> torch.nn.Module:
     """加载单个模型到指定设备"""
     checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=False)
@@ -288,10 +325,20 @@ def finalize_prediction(
     num_models: int,
     original_shape: Tuple[int, int, int],
 ) -> np.ndarray:
-    """最终处理：平均 → 二值化 → 后处理 → resize"""
+    """最终处理：平均 → Hysteresis/二值化 → 后处理 → resize"""
     prob_avg = prob_sum / num_models
-    pred_small = (prob_avg > THRESHOLD).astype(np.uint8)
 
+    # Hysteresis Thresholding 或 简单阈值
+    if HYSTERESIS_ENABLED:
+        pred_small = apply_hysteresis_3d(
+            prob_avg,
+            t_high=HYSTERESIS_HIGH,
+            t_low=HYSTERESIS_LOW,
+        )
+    else:
+        pred_small = (prob_avg > THRESHOLD).astype(np.uint8)
+
+    # 移除小连通分量
     if POSTPROCESS_RM_SMALL and POSTPROCESS_MIN_SIZE > 0:
         pred_small = remove_small_components(pred_small, POSTPROCESS_MIN_SIZE)
 
@@ -494,6 +541,10 @@ def main():
     print(f"Mode: {'Train Test' if USE_TRAIN_FOR_TEST else 'Submission'}")
     print(f"Dual GPU: {USE_DUAL_GPU}")
     print(f"TTA: {TTA_ENABLED}")
+    if HYSTERESIS_ENABLED:
+        print(f"Hysteresis:  t_high={HYSTERESIS_HIGH}, t_low={HYSTERESIS_LOW} (已验证 +1.25%)")
+    else:
+        print(f"Threshold:   {THRESHOLD}")
     print(f"Ensemble: {len(ENSEMBLE_CHECKPOINTS)} checkpoints")
     for i, ckpt in enumerate(ENSEMBLE_CHECKPOINTS):
         print(f"  [{i+1}] {Path(ckpt).name}")

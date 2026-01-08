@@ -52,9 +52,57 @@ except Exception as e:
     _SCIPY_IMPORT_ERROR = e
 
 # ==================== 手动配置 (修改这里!) ====================
-USE_KAGGLE = True
-USE_TRAIN_FOR_TEST = True
-USE_DUAL_GPU = True
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    v = v.strip().lower()
+    if v in {"1", "true", "yes", "y", "on"}:
+        return True
+    if v in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"Invalid env var {name}={v!r} (expected bool-like 0/1/true/false)")
+
+
+def _env_int(name: str, default: Optional[int]) -> Optional[int]:
+    v = os.environ.get(name)
+    if v is None or v.strip() == "":
+        return default
+    return int(v)
+
+
+def _env_float(name: str, default: Optional[float]) -> Optional[float]:
+    v = os.environ.get(name)
+    if v is None or v.strip() == "":
+        return default
+    return float(v)
+
+
+USE_KAGGLE = _env_bool("USE_KAGGLE", True)
+USE_TRAIN_FOR_TEST = _env_bool("USE_TRAIN_FOR_TEST", True)
+USE_DUAL_GPU = _env_bool("USE_DUAL_GPU", True)
+
+# ==================== 提交/自检配置 ====================
+# Kaggle 评测端很多时候只返回 “Submission failed” 而不展示详细日志。
+# 这类失败最常见的原因其实是：submission.zip 缺文件/文件名不对/输出 dtype 或 shape 不对。
+# 为了避免“看起来跑完了但其实 zip 不合规”，这里默认启用严格校验。
+FAIL_ON_INCOMPLETE_SUBMISSION = _env_bool("FAIL_ON_INCOMPLETE_SUBMISSION", True)
+
+# 可选：跑 task 时清理本次期望的输出文件，避免旧文件“误通过校验/误打包”
+CLEAN_EXPECTED_OUTPUTS = _env_bool("CLEAN_EXPECTED_OUTPUTS", False)
+
+# 可选：仅跑推理与校验，不生成 submission.zip（用于本地压力测试）
+SKIP_ZIP = _env_bool("SKIP_ZIP", False)
+
+# ==================== 显存模拟/限制（可选） ====================
+# 说明：
+# - PyTorch 不能真正把 GPU “硬切”成 16GB，但可以限制本进程 allocator 的最大占用比例，
+#   用来在本地复现 Kaggle T4(16GB) 的 OOM 风险。
+# - 若你的卡本来就是 16GB，可保持为 None。
+GPU_MEMORY_LIMIT_GB: Optional[float] = _env_float("GPU_MEMORY_LIMIT_GB", None)
+
+# 本地快速自测：限制处理的 volume 数；设为 None 表示不限制
+LOCAL_MAX_FILES: Optional[int] = _env_int("LOCAL_MAX_FILES", 6)
 
 # ==================== 内存配置 ====================
 TOTAL_MEMORY_GB = 30.0         # Kaggle 总 RAM
@@ -74,9 +122,14 @@ TILE_STEP_SIZE = 0.5
 USE_GAUSSIAN = True
 SIGMA_SCALE = 1.0 / 8
 PATCH_BATCH_SIZE = 6  # T4 显存限制
+# 支持用环境变量覆盖（用于本地/任务调参）
+PATCH_BATCH_SIZE = _env_int("PATCH_BATCH_SIZE", PATCH_BATCH_SIZE) or PATCH_BATCH_SIZE
+if PATCH_BATCH_SIZE <= 0:
+    raise ValueError(f"PATCH_BATCH_SIZE must be >= 1, got {PATCH_BATCH_SIZE}")
 
 # ==================== TTA 配置 ====================
 TTA_ENABLED = True  # 2-flip TTA (原始 + flip x)
+TTA_ENABLED = _env_bool("TTA_ENABLED", TTA_ENABLED)
 
 # ==================== 后处理 ====================
 THRESHOLD = 0.5
@@ -85,6 +138,12 @@ POSTPROCESS_MIN_SIZE = 100
 
 # ==================== 调试配置 ====================
 VERBOSE = True
+VERBOSE = _env_bool("VERBOSE", VERBOSE)
+
+if (LOCAL_MAX_FILES is not None) and (LOCAL_MAX_FILES <= 0):
+    raise ValueError(f"LOCAL_MAX_FILES must be >= 1 or unset, got {LOCAL_MAX_FILES}")
+if (GPU_MEMORY_LIMIT_GB is not None) and (GPU_MEMORY_LIMIT_GB <= 0):
+    raise ValueError(f"GPU_MEMORY_LIMIT_GB must be > 0 or unset, got {GPU_MEMORY_LIMIT_GB}")
 
 # ==================== 自动路径配置 ====================
 if USE_KAGGLE:
@@ -108,7 +167,10 @@ else:
     sys.path.insert(0, str(Path(__file__).parent.parent))
     DATA_DIR = Path("../data")
     CHECKPOINT = LOCAL_CHECKPOINT
-    TEST_DIR = DATA_DIR / "raw" / "train_images"
+    if USE_TRAIN_FOR_TEST:
+        TEST_DIR = DATA_DIR / "raw" / "train_images"
+    else:
+        TEST_DIR = DATA_DIR / "raw" / "test_images"
     OUTPUT_DIR = Path("../outputs/inference_patch")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -261,15 +323,26 @@ def load_model(checkpoint_path: str, device: str) -> torch.nn.Module:
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
     hparams = checkpoint.get('hyper_parameters', {})
 
+    state_dict = {k.replace('model.', ''): v for k, v in checkpoint['state_dict'].items() if k.startswith('model.')}
+
+    # 兼容：有些 ckpt 没有保存 init_filters（或保存为 None），会导致建模与权重 shape 不匹配。
+    init_filters = hparams.get('init_filters', None)
+    if init_filters is None:
+        w = state_dict.get("encoder.conv_init.weight")
+        if w is not None and hasattr(w, "shape") and len(w.shape) >= 1:
+            init_filters = int(w.shape[0])
+            print(f"  [INFO] init_filters not found in ckpt; inferred init_filters={init_filters} from encoder.conv_init.weight")
+        else:
+            init_filters = INIT_FILTERS
+
     model = build_model(
         name=MODEL_NAME,
         in_channels=1,
         out_channels=2,
-        init_filters=hparams.get('init_filters', INIT_FILTERS),
+        init_filters=int(init_filters),
         dropout_prob=0.0,
     )
 
-    state_dict = {k.replace('model.', ''): v for k, v in checkpoint['state_dict'].items() if k.startswith('model.')}
     model.load_state_dict(state_dict)
     model = model.to(device)
     model.eval()
@@ -476,7 +549,7 @@ def process_single_volume(
     # 计算 patch 信息
     slicers = get_all_slicers(original_shape, PATCH_SIZE, TILE_STEP_SIZE)
     stats['num_patches'] = len(slicers)
-    stats['num_forwards'] = len(slicers) * (5 if TTA_ENABLED else 1)
+    stats['num_forwards'] = len(slicers) * (len(get_tta_transforms()) if TTA_ENABLED else 1)
 
     # 滑窗推理
     prob = sliding_window_inference_batched(
@@ -598,48 +671,98 @@ def run_dual_gpu(
     print(f"  GPU1: {len(files_gpu1)} volumes")
     print(f"  Total RAM: {TOTAL_MEMORY_GB}GB, Margin: {MEMORY_MARGIN_GB}GB")
 
-    preds0, preds1 = [], []
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future0 = executor.submit(
+            run_single_gpu,
+            files_gpu0,
+            checkpoint,
+            "cuda:0",
+            output_dir,
+            "[GPU0]",
+        )
+        future1 = executor.submit(
+            run_single_gpu,
+            files_gpu1,
+            checkpoint,
+            "cuda:1",
+            output_dir,
+            "[GPU1]",
+        )
 
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            future0 = executor.submit(
-                run_single_gpu,
-                files_gpu0,
-                checkpoint,
-                "cuda:0",
-                output_dir,
-                "[GPU0]",
-            )
-            future1 = executor.submit(
-                run_single_gpu,
-                files_gpu1,
-                checkpoint,
-                "cuda:1",
-                output_dir,
-                "[GPU1]",
-            )
-
-            # 等待结果，带异常处理
-            try:
-                preds0 = future0.result(timeout=36000)  # 10 小时超时
-            except Exception as e:
-                print(f"[ERROR] GPU0 failed: {e}")
-                import traceback
-                traceback.print_exc()
-
-            try:
-                preds1 = future1.result(timeout=36000)
-            except Exception as e:
-                print(f"[ERROR] GPU1 failed: {e}")
-                import traceback
-                traceback.print_exc()
-
-    except Exception as e:
-        print(f"[ERROR] ThreadPoolExecutor failed: {e}")
-        import traceback
-        traceback.print_exc()
+        # 任意一张卡失败都直接抛错，避免生成“不完整 submission.zip”导致 Kaggle 端无日志失败
+        preds0 = future0.result(timeout=36000)  # 10 小时超时
+        preds1 = future1.result(timeout=36000)
 
     return preds0 + preds1
+
+
+def get_expected_prediction_filenames(test_files: List[Path]) -> List[str]:
+    """根据输入文件列表生成期望的输出文件名（zip 内部 arcname）"""
+    return [f"{p.stem}.tif" for p in test_files]
+
+
+def get_tiff_metadata(path: Path) -> Tuple[Tuple[int, ...], str]:
+    """快速读取 tif 的 shape/dtype（优先走元数据，不整块载入）"""
+    try:
+        with tifffile.TiffFile(str(path)) as tif:
+            series = tif.series[0]
+            return tuple(series.shape), str(series.dtype)
+    except Exception:
+        arr = tifffile.imread(str(path))
+        return tuple(arr.shape), str(arr.dtype)
+
+
+def apply_gpu_memory_limit(limit_gb: Optional[float], device_ids: List[int]) -> None:
+    """限制本进程可用 GPU 显存（用于本地模拟 16GB）。"""
+    if limit_gb is None:
+        return
+    if torch.cuda.device_count() <= 0:
+        print("[WARN] GPU_MEMORY_LIMIT_GB is set but no CUDA device is available.")
+        return
+
+    for device_id in device_ids:
+        try:
+            props = torch.cuda.get_device_properties(device_id)
+            total_gb = props.total_memory / (1024 ** 3)
+            if total_gb <= 0:
+                continue
+
+            fraction = min(1.0, float(limit_gb) / float(total_gb))
+            fraction = max(0.01, fraction)
+            torch.cuda.set_per_process_memory_fraction(fraction, device=device_id)
+            print(
+                f"[GPU] Limit cuda:{device_id}: fraction={fraction:.3f} "
+                f"(~{limit_gb:.1f}GB of {total_gb:.1f}GB total)"
+            )
+        except Exception as e:
+            print(f"[WARN] Failed to set per-process memory fraction for cuda:{device_id}: {e}")
+
+
+def verify_outputs_strict(
+    *,
+    expected_filenames: List[str],
+    output_dir: Path,
+    check_format: bool = True,
+) -> None:
+    """严格校验输出是否齐全且格式合理，避免“无日志提交失败”"""
+    missing = [name for name in expected_filenames if not (output_dir / name).exists()]
+    if missing:
+        sample = ", ".join(missing[:10])
+        raise RuntimeError(
+            f"Missing {len(missing)}/{len(expected_filenames)} prediction files in {output_dir}. "
+            f"Examples: {sample}"
+        )
+
+    if not check_format:
+        return
+
+    # 只检查前几个，避免对大测试集增加太多 IO
+    for name in expected_filenames[:3]:
+        shape, dtype = get_tiff_metadata(output_dir / name)
+        if len(shape) != 3:
+            raise RuntimeError(f"Invalid prediction shape for {name}: shape={shape} (expected 3D volume)")
+        if dtype != "uint8":
+            raise RuntimeError(f"Invalid prediction dtype for {name}: dtype={dtype} (expected uint8)")
 
 
 # ==================== 主流程 ====================
@@ -661,6 +784,12 @@ def main():
     print(f"Memory Config:  {TOTAL_MEMORY_GB}GB total, {MEMORY_MARGIN_GB}GB margin")
     print("=" * 70)
 
+    if USE_TRAIN_FOR_TEST:
+        print(
+            "\n[WARN] USE_TRAIN_FOR_TEST=True: 当前会对 train_images 生成预测，仅用于本地自测/调参。\n"
+            "       真实提交请设 USE_TRAIN_FOR_TEST=False（使用 test_images），否则 submission.zip 往往会缺 test 文件。\n"
+        )
+
     # 初始内存状态
     print_memory_status("Initial ")
 
@@ -673,26 +802,36 @@ def main():
     )
 
     if not test_files:
-        print("ERROR: No test files found!")
-        # 创建空的 submission.zip 以避免提交错误
-        zip_path = OUTPUT_DIR / "submission.zip"
-        with zipfile.ZipFile(zip_path, 'w') as zipf:
-            pass
-        print(f"Created empty submission.zip")
-        return
+        raise FileNotFoundError(f"No test files found under: {TEST_DIR}")
 
     print(f"Found {len(test_files)} files")
 
     # 本地测试限制
-    if not USE_KAGGLE and len(test_files) > 6:
-        print(f"Local mode: limiting to 6 samples")
-        test_files = test_files[:6]
+    if (not USE_KAGGLE) and (LOCAL_MAX_FILES is not None) and (len(test_files) > LOCAL_MAX_FILES):
+        print(f"Local mode: limiting to {LOCAL_MAX_FILES} samples")
+        test_files = test_files[:LOCAL_MAX_FILES]
+
+    expected_filenames = get_expected_prediction_filenames(test_files)
+
+    # 可选：清理本次“期望输出”对应的旧文件，防止旧结果误通过校验
+    if CLEAN_EXPECTED_OUTPUTS:
+        removed = 0
+        for name in expected_filenames:
+            p = OUTPUT_DIR / name
+            if p.exists():
+                try:
+                    p.unlink()
+                    removed += 1
+                except Exception as e:
+                    raise RuntimeError(f"Failed to remove existing output {p}: {e}")
+        if removed > 0:
+            print(f"Cleaned {removed} existing prediction files in {OUTPUT_DIR}")
 
     # 预估计算量
     sample_shape = (320, 320, 320)
     steps = compute_steps(sample_shape, PATCH_SIZE, TILE_STEP_SIZE)
     patches_per_vol = np.prod([len(s) for s in steps])
-    num_tta = 5 if TTA_ENABLED else 1
+    num_tta = len(get_tta_transforms()) if TTA_ENABLED else 1
     total_forwards = patches_per_vol * num_tta
 
     print(f"\nEstimated per volume (320³):")
@@ -707,6 +846,13 @@ def main():
         props = torch.cuda.get_device_properties(i)
         print(f"  GPU{i}: {props.name}, {props.total_memory / 1024**3:.1f}GB")
 
+    # 本地模拟 16GB 显存（可选）：必须在加载模型前设置
+    if GPU_MEMORY_LIMIT_GB is not None:
+        apply_gpu_memory_limit(
+            GPU_MEMORY_LIMIT_GB,
+            device_ids=[0] if (not USE_DUAL_GPU or num_gpus < 2) else [0, 1],
+        )
+
     # 运行推理
     t_start = time.time()
 
@@ -720,41 +866,34 @@ def main():
     total_time = time.time() - t_start
     print(f"\nTotal inference time: {total_time:.1f}s ({total_time/60:.1f}min)")
 
-    # 如果 predictions 为空，扫描目录中已生成的文件
-    if not predictions:
-        print(f"\nWARNING: predictions list is empty, scanning output directory...")
-        existing_tifs = list(OUTPUT_DIR.glob("*.tif"))
-        predictions = [f.name for f in existing_tifs]
-        print(f"  Found {len(predictions)} existing .tif files")
+    # 严格校验：缺文件/格式不对直接报错（避免 Kaggle 端无日志失败）
+    if (not USE_TRAIN_FOR_TEST) or FAIL_ON_INCOMPLETE_SUBMISSION:
+        verify_outputs_strict(
+            expected_filenames=expected_filenames,
+            output_dir=OUTPUT_DIR,
+            check_format=True,
+        )
+    print(f"\nVerified predictions: {len(expected_filenames)}/{len(expected_filenames)}")
 
-    # 验证输出
-    print(f"\nVerifying {len(predictions)} predictions...")
-    valid_count = 0
-    for filename in predictions:
-        file_path = OUTPUT_DIR / filename
-        if file_path.exists():
-            valid_count += 1
-        else:
-            print(f"  WARNING: Missing {filename}")
+    # 打包：按 expected_filenames 顺序写入，确保 zip 内部无子目录且不混入多余文件
+    if SKIP_ZIP:
+        print("\nSKIP_ZIP=1: skip creating submission.zip")
+        return
 
-    print(f"  Valid files: {valid_count}/{len(predictions)}")
-
-    # 打包 (即使没有文件也创建空 zip)
     print(f"\nCreating submission.zip...")
     zip_path = OUTPUT_DIR / "submission.zip"
     try:
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            for filename in predictions:
+            for filename in expected_filenames:
                 file_path = OUTPUT_DIR / filename
-                if file_path.exists():
-                    zipf.write(file_path, filename)
-                    if USE_KAGGLE:
-                        file_path.unlink()
+                zipf.write(file_path, filename)
+                if USE_KAGGLE:
+                    file_path.unlink()
 
         print(f"\n{'=' * 70}")
         print(f"DONE!")
         print(f"  Submission: {zip_path}")
-        print(f"  Files:      {valid_count}")
+        print(f"  Files:      {len(expected_filenames)}")
         if zip_path.exists():
             print(f"  Size:       {zip_path.stat().st_size / 1024 / 1024:.1f} MB")
         print(f"  Time:       {total_time:.1f}s")

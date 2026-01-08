@@ -18,6 +18,12 @@ from scipy import ndimage
 import edt
 from surface_distance import lookup_tables
 
+# ============ Surface Dice 常量缓存 ============
+_SPACING_MM = (1.0, 1.0, 1.0)
+_NEIGHBOUR_CODE_KERNEL_3D = lookup_tables.ENCODE_NEIGHBOURHOOD_3D_KERNEL
+_NEIGHBOUR_CODE_TO_SURFACE_AREA_3D = lookup_tables.create_table_neighbour_code_to_surface_area(_SPACING_MM)
+_FULL_TRUE_NEIGHBOUR_CODE_3D = 0b11111111
+
 # ============ 全局变量（fork 模式下子进程继承） ============
 _g_preds = None
 _g_labels = None
@@ -46,29 +52,32 @@ def compute_surface_dice_fast(pred_bool, label_bool, tolerance=2.0, edt_threads=
     """
     快速 Surface Dice - 用 edt 多线程替换 scipy
     """
-    spacing_mm = (1.0, 1.0, 1.0)
-
     if not pred_bool.any() or not label_bool.any():
         return 0.0
 
-    # 计算 bounding box
+    # 计算 bounding box（避免 np.argwhere 的巨大内存/时间开销）
     mask_union = pred_bool | label_bool
-    coords = np.argwhere(mask_union)
-    if len(coords) == 0:
-        return 0.0
-
-    bbox_min = coords.min(axis=0)
-    bbox_max = coords.max(axis=0)
+    sls = []
+    for ax in range(3):
+        proj = mask_union.any(axis=tuple(i for i in range(3) if i != ax))
+        idx = np.flatnonzero(proj)
+        if idx.size == 0:
+            return 0.0
+        sls.append(slice(int(idx[0]), int(idx[-1]) + 1))
 
     # Crop + pad
-    slices = tuple(slice(max(0, b-1), min(s, e+2)) for b, e, s in zip(bbox_min, bbox_max, pred_bool.shape))
+    # 原实现: [bbox_min-1, bbox_max+1]（stop 是 bbox_max+2，因为 slice stop 排除）
+    slices = tuple(
+        slice(max(0, sl.start - 1), min(dim, sl.stop + 1))
+        for sl, dim in zip(sls, pred_bool.shape)
+    )
     crop_pred = pred_bool[slices].astype(np.uint8)
     crop_label = label_bool[slices].astype(np.uint8)
 
     # Neighbour code kernel (2x2x2)
-    kernel = lookup_tables.ENCODE_NEIGHBOURHOOD_3D_KERNEL
-    neighbour_code_to_surface_area = lookup_tables.create_table_neighbour_code_to_surface_area(spacing_mm)
-    full_true = 0b11111111
+    kernel = _NEIGHBOUR_CODE_KERNEL_3D
+    neighbour_code_to_surface_area = _NEIGHBOUR_CODE_TO_SURFACE_AREA_3D
+    full_true = _FULL_TRUE_NEIGHBOUR_CODE_3D
 
     # Compute neighbour codes
     nc_pred = ndimage.correlate(crop_pred, kernel, mode="constant", cval=0)
@@ -82,8 +91,8 @@ def compute_surface_dice_fast(pred_bool, label_bool, tolerance=2.0, edt_threads=
         return 0.0
 
     # EDT using edt package (multi-threaded!)
-    distmap_pred = edt.edt(~borders_pred, anisotropy=spacing_mm, parallel=edt_threads)
-    distmap_label = edt.edt(~borders_label, anisotropy=spacing_mm, parallel=edt_threads)
+    distmap_pred = edt.edt(~borders_pred, anisotropy=_SPACING_MM, parallel=edt_threads)
+    distmap_label = edt.edt(~borders_label, anisotropy=_SPACING_MM, parallel=edt_threads)
 
     # Surface areas
     area_pred = neighbour_code_to_surface_area[nc_pred]
