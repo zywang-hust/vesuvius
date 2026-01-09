@@ -154,15 +154,11 @@ class VesuviusModule(pl.LightningModule):
             loss_val = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
-            # Keep DDP static_graph happy even when loss becomes constant (e.g., all ignore)
-            loss_val = loss_val + 0.0 * sum(o.sum() for o in outputs)
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
-            # Keep DDP static_graph happy even when loss becomes constant (e.g., all ignore)
-            loss_val = loss_val + 0.0 * outputs.sum()
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
         self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
@@ -447,8 +443,8 @@ def main():
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
         strategy=DDPStrategy(
-            find_unused_parameters=False,
-            static_graph=True,
+            find_unused_parameters=True,
+            static_graph=False,
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
