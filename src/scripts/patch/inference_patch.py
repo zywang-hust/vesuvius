@@ -164,7 +164,7 @@ if USE_KAGGLE:
 else:
     print("=" * 60)
     print("Local Environment")
-    sys.path.insert(0, str(Path(__file__).parent.parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     DATA_DIR = Path("../data")
     CHECKPOINT = LOCAL_CHECKPOINT
     if USE_TRAIN_FOR_TEST:
