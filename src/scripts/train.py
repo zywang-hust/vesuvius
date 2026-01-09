@@ -44,8 +44,8 @@ WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 WARMUP_EPOCHS = 10  # 200 epoch 对应缩小
-ACCUMULATE_GRAD_BATCHES = 1
-BATCH_SIZE = 4
+ACCUMULATE_GRAD_BATCHES = 2
+BATCH_SIZE = 2
 
 # Early Stopping 配置
 EARLY_STOP_PATIENCE = 20  # 200 epoch 对应缩小
@@ -81,7 +81,7 @@ WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # Profiling（真实训练中逐步测）
-ENABLE_PROFILING = True
+ENABLE_PROFILING = False
 PROFILE_WARMUP_STEPS = 5
 PROFILE_STEPS = 50
 PROFILE_LOG_EVERY = 10
@@ -154,11 +154,15 @@ class VesuviusModule(pl.LightningModule):
             loss_val = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
+            # Keep DDP static_graph happy even when loss becomes constant (e.g., all ignore)
+            loss_val = loss_val + 0.0 * sum(o.sum() for o in outputs)
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
+            # Keep DDP static_graph happy even when loss becomes constant (e.g., all ignore)
+            loss_val = loss_val + 0.0 * outputs.sum()
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
         self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
@@ -443,8 +447,8 @@ def main():
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
         strategy=DDPStrategy(
-            find_unused_parameters=True,
-            static_graph=False,
+            find_unused_parameters=False,
+            static_graph=True,
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
