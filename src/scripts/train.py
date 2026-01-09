@@ -69,7 +69,7 @@ RESUME_CKPT = None  # 从头训练
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
 DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_320_nearest")
-NUM_WORKERS = 4
+NUM_WORKERS = 2
 
 # 单机 8 卡
 NUM_DEVICES = 8
@@ -300,11 +300,23 @@ class StepProfiler(pl.Callback):
             mem_alloc = torch.cuda.memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else None
             mem_reserved = torch.cuda.memory_reserved() / (1024 ** 2) if torch.cuda.is_available() else None
 
+            aug_time = None
+            if trainer.datamodule is not None:
+                aug_time = getattr(trainer.datamodule, "_last_aug_time", None)
+            data_loading = None
+            if self._data_time is not None:
+                if aug_time is None:
+                    data_loading = self._data_time
+                else:
+                    data_loading = max(0.0, self._data_time - aug_time)
+
             record = {
                 "epoch": trainer.current_epoch,
                 "batch_idx": batch_idx,
                 "global_step": trainer.global_step,
                 "data_time_s": self._data_time,
+                "data_loading_s": data_loading,
+                "aug_time_s": aug_time,
                 "fwd_time_s": fwd_time,
                 "bwd_time_s": bwd_time,
                 "opt_time_s": opt_time,
@@ -351,6 +363,8 @@ def main():
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
         val_ratio=VAL_RATIO,
+        profile_timing=ENABLE_PROFILING,
+        profile_sync_cuda=PROFILE_SYNC_CUDA,
     )
     dm.setup()
 

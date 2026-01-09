@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Tuple, Optional
 
 import numpy as np
+import time
 import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -79,7 +80,15 @@ def split_sequential(data_dir: str, val_ratio: float = 0.2):
 class VesuviusDataModule(pl.LightningDataModule):
     """DataModule with GPU augmentation"""
 
-    def __init__(self, data_dir: str, batch_size: int = 1, num_workers: int = 8, val_ratio: float = 0.2):
+    def __init__(
+        self,
+        data_dir: str,
+        batch_size: int = 1,
+        num_workers: int = 8,
+        val_ratio: float = 0.2,
+        profile_timing: bool = False,
+        profile_sync_cuda: bool = True,
+    ):
         super().__init__()
         self.data_dir = data_dir
         self.batch_size = batch_size
@@ -87,6 +96,9 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.val_ratio = val_ratio
         self.train_transforms = self._get_train_transforms()
         self.val_transforms = MT.Compose([])
+        self.profile_timing = profile_timing
+        self.profile_sync_cuda = profile_sync_cuda
+        self._last_aug_time = 0.0
 
     def _get_train_transforms(self):
         """训练增强"""
@@ -145,12 +157,24 @@ class VesuviusDataModule(pl.LightningDataModule):
         labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
         frag_ids = [fid for x, y, fid in batch]
 
+        timing_aug = self.profile_timing and self.trainer.training
+        if timing_aug and self.profile_sync_cuda and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t_aug_start = time.perf_counter() if timing_aug else None
+
         x_list, y_list = [], []
         for i in range(len(frag_ids)):
             data = {"image": images[i], "label": labels[i]}
             data = transforms(data)
             x_list.append(data["image"])
             y_list.append(data["label"])
+
+        if timing_aug:
+            if self.profile_sync_cuda and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self._last_aug_time = time.perf_counter() - t_aug_start
+        else:
+            self._last_aug_time = 0.0
 
         return torch.stack(x_list), torch.stack(y_list).long(), frag_ids
 
