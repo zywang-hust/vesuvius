@@ -33,10 +33,10 @@ class VesuviusDataset(Dataset):
 
     def __getitem__(self, idx: int):
         image = np.load(self.image_paths[idx])
-        label = np.load(self.label_paths[idx]).astype(np.uint8)
+        label = np.load(self.label_paths[idx])
         frag_id = Path(self.image_paths[idx]).stem
 
-        image_t = torch.from_numpy(image.astype(np.float16)).half()
+        image_t = torch.from_numpy(image).half()
         label_t = torch.from_numpy(label).to(torch.uint8)
 
         return image_t, label_t, frag_id
