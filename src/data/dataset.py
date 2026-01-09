@@ -125,12 +125,11 @@ def _apply_batched_gpu_aug(images: torch.Tensor, labels: torch.Tensor) -> tuple[
         angles[:, 1] = (torch.rand(n, device=device) * 2 - 1) * ROTATE_RANGE
         angles[:, 2] = (torch.rand(n, device=device) * 2 - 1) * ROTATE_RANGE
 
-        rot = _build_rotation_matrices(angles)
-        theta = torch.zeros((n, 3, 4), device=device, dtype=rot.dtype)
-        theta[:, :3, :3] = rot
-        theta = theta.to(dtype=imgs.dtype)
-
         imgs = images[idx]
+        rot = _build_rotation_matrices(angles).to(dtype=imgs.dtype)
+        theta = torch.zeros((n, 3, 4), device=device, dtype=imgs.dtype)
+        theta[:, :3, :3] = rot
+
         lbls = labels[idx].to(dtype=imgs.dtype)
         grid = F.affine_grid(theta, size=imgs.size(), align_corners=ALIGN_CORNERS)
         if grid.dtype != imgs.dtype:
