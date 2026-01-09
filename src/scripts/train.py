@@ -13,6 +13,8 @@ import os
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 
 from datetime import datetime
+import json
+import time
 
 import torch
 import torch.nn as nn
@@ -76,6 +78,14 @@ NUM_NODES = 1
 # WandB
 WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
+
+# Profiling（真实训练中逐步测）
+ENABLE_PROFILING = False
+PROFILE_WARMUP_STEPS = 5
+PROFILE_STEPS = 50
+PROFILE_LOG_EVERY = 10
+PROFILE_DIR = "../logs/profile"
+PROFILE_SYNC_CUDA = True
 # ========================================================================
 
 
@@ -198,6 +208,134 @@ class VesuviusModule(pl.LightningModule):
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
 
 
+# ==================== Profiling ====================
+class StepProfiler(pl.Callback):
+    """逐步 profiling（含数据等待/前向/反向/优化）"""
+
+    def __init__(
+        self,
+        enabled: bool,
+        warmup_steps: int,
+        max_steps: int,
+        log_every: int,
+        out_dir: str,
+        sync_cuda: bool = True,
+    ):
+        self.enabled = enabled
+        self.warmup_steps = warmup_steps
+        self.max_steps = max_steps
+        self.log_every = log_every
+        self.out_dir = Path(out_dir)
+        self.sync_cuda = sync_cuda
+
+        self._fh = None
+        self._last_batch_end = None
+        self._batch_start = None
+        self._forward_end = None
+        self._backward_end = None
+        self._opt_start = None
+        self._opt_end = None
+        self._seen = 0
+        self._profiled = 0
+
+    def _sync(self):
+        if self.sync_cuda and torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+    def on_fit_start(self, trainer, pl_module):
+        if not self.enabled:
+            return
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        path = self.out_dir / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
+        self._fh = open(path, "w", encoding="utf-8")
+        self._last_batch_end = time.perf_counter()
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        if not self.enabled:
+            return
+        self._sync()
+        now = time.perf_counter()
+        self._data_time = now - self._last_batch_end if self._last_batch_end else None
+        self._batch_start = now
+
+    def on_before_backward(self, trainer, pl_module, loss):
+        if not self.enabled:
+            return
+        self._sync()
+        self._forward_end = time.perf_counter()
+
+    def on_after_backward(self, trainer, pl_module):
+        if not self.enabled:
+            return
+        self._sync()
+        self._backward_end = time.perf_counter()
+
+    def on_before_optimizer_step(self, trainer, pl_module, optimizer):
+        if not self.enabled:
+            return
+        self._sync()
+        self._opt_start = time.perf_counter()
+
+    def on_after_optimizer_step(self, trainer, pl_module, optimizer):
+        if not self.enabled:
+            return
+        self._sync()
+        self._opt_end = time.perf_counter()
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if not self.enabled:
+            return
+        self._sync()
+        end = time.perf_counter()
+        self._seen += 1
+
+        in_warmup = self._seen <= self.warmup_steps
+        if (not in_warmup) and (self._profiled < self.max_steps):
+            batch_time = end - self._batch_start if self._batch_start else None
+            fwd_time = (self._forward_end - self._batch_start) if (self._forward_end and self._batch_start) else None
+            bwd_time = (self._backward_end - self._forward_end) if (self._backward_end and self._forward_end) else None
+            opt_time = (self._opt_end - self._opt_start) if (self._opt_end and self._opt_start) else None
+            did_opt = opt_time is not None
+
+            mem_alloc = torch.cuda.memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else None
+            mem_reserved = torch.cuda.memory_reserved() / (1024 ** 2) if torch.cuda.is_available() else None
+
+            record = {
+                "epoch": trainer.current_epoch,
+                "batch_idx": batch_idx,
+                "global_step": trainer.global_step,
+                "data_time_s": self._data_time,
+                "fwd_time_s": fwd_time,
+                "bwd_time_s": bwd_time,
+                "opt_time_s": opt_time,
+                "batch_time_s": batch_time,
+                "optimizer_step": did_opt,
+                "mem_alloc_mb": mem_alloc,
+                "mem_reserved_mb": mem_reserved,
+            }
+            self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._fh.flush()
+
+            self._profiled += 1
+            if self.log_every > 0 and self._profiled % self.log_every == 0:
+                avg = self._profiled / max(1e-6, (end - self._start_time))
+                print(f"[profile] steps={self._profiled}/{self.max_steps}, avg_steps_per_s={avg:.2f}")
+
+        if self._seen == self.warmup_steps:
+            self._start_time = end
+
+        self._last_batch_end = end
+        self._forward_end = None
+        self._backward_end = None
+        self._opt_start = None
+        self._opt_end = None
+
+    def on_fit_end(self, trainer, pl_module):
+        if self._fh:
+            self._fh.close()
+            self._fh = None
+
+
 # ==================== Main ====================
 def main():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -247,6 +385,15 @@ def main():
     callbacks = [checkpoint_callback, early_stop]
     if is_rank0:
         callbacks.append(lr_monitor)
+    profile_cb = StepProfiler(
+        enabled=ENABLE_PROFILING and is_rank0,
+        warmup_steps=PROFILE_WARMUP_STEPS,
+        max_steps=PROFILE_STEPS,
+        log_every=PROFILE_LOG_EVERY,
+        out_dir=PROFILE_DIR,
+        sync_cuda=PROFILE_SYNC_CUDA,
+    )
+    callbacks.append(profile_cb)
 
     wandb_logger = None
     if is_rank0:
