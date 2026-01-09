@@ -200,6 +200,9 @@ class VesuviusModule(pl.LightningModule):
 
 # ==================== Main ====================
 def main():
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_rank0 = local_rank == 0
+
     if not Path(DATA_DIR).exists():
         print(f"Data directory not found: {DATA_DIR}")
         print(f"Run preprocessing first: python -m data.preprocess --size {MODEL_INPUT_SIZE}")
@@ -243,14 +246,17 @@ def main():
 
     callbacks = [checkpoint_callback, lr_monitor, early_stop]
 
-    wandb_logger = WandbLogger(
-        entity=WANDB_ENTITY,
-        project=WANDB_PROJECT,
-        name=run_name,
-        save_dir="../logs",
-        offline=False,
-    )
-    wandb_logger.experiment.config.update({
+    wandb_logger = None
+    if is_rank0:
+        wandb_logger = WandbLogger(
+            entity=WANDB_ENTITY,
+            project=WANDB_PROJECT,
+            name=run_name,
+            save_dir="../logs",
+            offline=False,
+        )
+
+    hparams = {
         "model": "SegResNetDS",
         "input_size": MODEL_INPUT_SIZE,
         "batch_size": BATCH_SIZE,
@@ -263,7 +269,9 @@ def main():
         "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
         "label_smoothing": LABEL_SMOOTHING,
-    })
+    }
+    if is_rank0 and wandb_logger is not None:
+        wandb_logger.log_hyperparams(hparams)
 
     trainer = pl.Trainer(
         max_epochs=MAX_EPOCHS,
@@ -276,7 +284,7 @@ def main():
         gradient_clip_val=GRADIENT_CLIP_VAL,
         gradient_clip_algorithm="norm",
         callbacks=callbacks,
-        logger=wandb_logger,
+        logger=wandb_logger if is_rank0 else False,
         log_every_n_steps=10,
         val_check_interval=1.0,
         benchmark=True,
