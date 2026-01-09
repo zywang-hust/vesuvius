@@ -30,7 +30,7 @@ Success could unlock works of philosophy, poetry, and history that haven't been 
 ```bash
 # Training (两种方式)
 cd src/scripts
-python train.py --name my_experiment --offline    # 160³ 全图训练
+python train.py --name my_experiment --offline    # 320³ 全图训练 (8卡 DDP)
 python train_patch.py                              # Patch 训练 (nnUNet 风格)
 
 # Debug mode (2 batches for quick testing)
@@ -48,7 +48,7 @@ python inference_patch.py  # 滑窗推理 (原始分辨率, 160³ patch)
 
 # Data preprocessing (resize + distance maps)
 cd src
-python -m data.preprocess --size 160 --data_dir ../data/npy_320 --output_dir ../data/npy_160
+python -m data.preprocess --size 320 --data_dir ../data/raw --output_dir ../data/npy_320_nearest
 
 # Install metric library
 cd metrics/topological-metrics-kaggle && pip install -e .
@@ -117,16 +117,13 @@ src/
 
 #### **Augmentation Strategy** (`src/data/dataset.py`)
 Applied **on GPU** during training via MONAI transforms in `on_after_batch_transfer()`:
-- **Geometric**: RandFlipd (3 axes, 50%), RandRotate90d (xy平面, 50%), RandRotated (±30°, 50%)
+- **Geometric**: RandFlipd (3 axes, 50%), RandRotate90d (xy平面, 50%)
 - **Occlusion**: RandCoarseDropoutd (20 holes × 24³, 当前消融关闭)
 - **Intensity**: RandShiftIntensityd (±0.1), RandGaussianNoised (σ=0.01)
 - **Mode**: Bilinear for images, nearest for labels to preserve discrete classes
 - **Validation**: No augmentation (empty transform compose)
 
-**Why aggressive augmentation?**
-- Large rotations (±30°) promote view invariance
-- Coarse dropout (small distributed holes) trains model to handle gaps without breaking continuity
-- More distributed occlusion (20 holes) better simulates natural damage patterns
+**注意**: RandRotated(±30°) 已移除，仅保留 RandRotate90d（无插值损失）
 
 #### **Model Architecture** (`src/core/models.py`)
 
@@ -344,28 +341,51 @@ Hardcoded in `src/scripts/train.py`:
 | Config | Value | Purpose |
 |--------|-------|---------|
 | Model | SegResNetDS | Deep Supervision (dsdepth=3) |
-| Input Size | 160³ | GPU memory constraint |
-| Batch Size | 3 | Per-GPU batch |
-| Accumulate Grad | 12 | Effective batch = 36 |
+| Input Size | **320³** | 升级分辨率 (原 160³) |
+| Batch Size | 1 | Per-GPU batch |
+| Accumulate Grad | 4 | Effective batch = 32 (8卡) |
 | Learning Rate | 1e-3 | Warmup-safe for FP16 |
 | Weight Decay | 1e-4 | L2 regularization |
 | Precision | FP16-mixed | GPU acceleration |
-| Max Epochs | 300 | Extended training |
-| Early Stop Patience | 20 epochs | Prevent overfitting |
-| Warmup Epochs | 10 | Stable FP16 training |
+| Max Epochs | **400** | Extended training |
+| Early Stop Patience | **40 epochs** | 延长观察损失收敛 |
+| Warmup Epochs | **20** | 稳定 Focal Loss 初期梯度 |
 | Gradient Clip | 1.0 (norm) | Prevent instability |
 | Optimizer | AdamW | |
-| Scheduler | Warmup (10 epochs) → CosineAnneal | |
+| Scheduler | Warmup (20 epochs) → CosineAnneal | |
 | Loss | DiceFocalLoss(γ=2.0, α=0.75) | Focal + Dice |
+| DDP | 8 GPUs | `ddp_find_unused_parameters_false` |
 
 **Model-specific parameters**:
 - SegResNetDS: `init_filters=32`, `dsdepth=3` (无 dropout_prob)
 
 **DataLoader settings**:
-- Num workers: 8 (CPU loaders)
+- Num workers: 2 (DDP 环境下减少)
 - Prefetch factor: 4
 - Pin memory: True
 - Val ratio: 0.2 (20%)
+- Data dir: `npy_320_nearest` (原 npy_160)
+
+### Profiling System (新增)
+
+训练脚本包含逐步性能监控系统 (`StepProfiler` callback):
+
+```python
+# train.py 配置
+ENABLE_PROFILING = True
+PROFILE_WARMUP_STEPS = 5   # 跳过前5步
+PROFILE_STEPS = 50         # 记录50步
+PROFILE_LOG_EVERY = 10     # 每10步输出
+PROFILE_DIR = "../logs/profile"
+```
+
+记录的指标:
+- 数据加载时间
+- 增强时间 (GPU)
+- 前向传播时间
+- 反向传播时间
+- 优化器步时间
+- GPU 显存使用
 
 ## Current Experiment Status
 
@@ -377,9 +397,9 @@ logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_263_dice_0.5398.ckpt
 ### 当前增强配置 (dataset.py)
 ```python
 RandFlipd × 3 轴 (prob=0.5)
-RandRotate90d (xy平面, prob=0.5)  # 新增 commit e9c0ffd
-RandRotated (±30°, prob=0.5)
-# CoarseDropout 当前关闭 (消融实验 commit 611a0cc)
+RandRotate90d (xy平面, prob=0.5)
+# RandRotated(±30°) 已移除
+# CoarseDropout 当前关闭 (消融实验)
 RandShiftIntensityd (±0.1, prob=0.5)
 RandGaussianNoised (σ=0.01, prob=0.3)
 ```
@@ -387,7 +407,8 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 ### 实验历史 (按时间倒序)
 | Commit | 变更 | 备注 |
 |--------|------|------|
-| e9c0ffd | +RandRotate90d(xy) | 无插值损失 |
+| 5aab3f6 | Profiling + rotate90 | 启用性能监控 |
+| e9c0ffd | +RandRotate90d(xy), -RandRotated | 无插值损失 |
 | 611a0cc | -CoarseDropout | 消融实验 |
 | 37261c4 | DiceFocalLoss | 替代 TverskyLoss+DiceCE |
 
@@ -398,6 +419,8 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 - **最佳阈值**: 0.6 (Score=0.5629)
 
 ## Inference Strategy
+
+⚠️ **重要**: 当前 `inference.py` 使用 160³ 输入，但 `train.py` 已升级到 320³。确保推理配置与训练模型匹配。
 
 ### 全图推理 (`inference.py`)
 - 下采样到 160³ → 模型推理 → 上采样回原始分辨率

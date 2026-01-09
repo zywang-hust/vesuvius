@@ -37,17 +37,17 @@ from data.dataset import VesuviusDataModule
 # ==================== 硬编码配置 ====================
 MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 320
-MAX_EPOCHS = 400
+MAX_EPOCHS = 200
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 20  # 延长warmup以稳定Focal Loss初期梯度
-ACCUMULATE_GRAD_BATCHES = 4  # batch=1, effective=32 (8卡)
-BATCH_SIZE = 1
+WARMUP_EPOCHS = 10  # 200 epoch 对应缩小
+ACCUMULATE_GRAD_BATCHES = 1
+BATCH_SIZE = 4
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 40  # 延长patience观察新损失函数收敛
+EARLY_STOP_PATIENCE = 20  # 200 epoch 对应缩小
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
