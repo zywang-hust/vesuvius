@@ -443,8 +443,8 @@ def main():
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
         strategy=DDPStrategy(
-            find_unused_parameters=False,
-            static_graph=True,
+            find_unused_parameters=True,
+            static_graph=False,
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
