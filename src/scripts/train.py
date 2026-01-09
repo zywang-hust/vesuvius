@@ -21,6 +21,7 @@ import torch.nn as nn
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from pytorch_lightning.loggers import WandbLogger
+from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
@@ -159,7 +160,7 @@ class VesuviusModule(pl.LightningModule):
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
 
-        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
         self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
         self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
@@ -441,7 +442,11 @@ def main():
         accelerator="gpu",
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
-        strategy="ddp_find_unused_parameters_false",
+        strategy=DDPStrategy(
+            find_unused_parameters=False,
+            static_graph=True,
+            gradient_as_bucket_view=True,
+        ),
         precision=PRECISION,
         accumulate_grad_batches=ACCUMULATE_GRAD_BATCHES,
         gradient_clip_val=GRADIENT_CLIP_VAL,
