@@ -34,15 +34,15 @@ from data.dataset import VesuviusDataModule
 
 # ==================== 硬编码配置 ====================
 MODEL_NAME = "segresnetds"
-MODEL_INPUT_SIZE = 160
-MAX_EPOCHS = 300
+MODEL_INPUT_SIZE = 320
+MAX_EPOCHS = 400
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 WARMUP_EPOCHS = 20  # 延长warmup以稳定Focal Loss初期梯度
-ACCUMULATE_GRAD_BATCHES = 12  # batch=3, effective=36
-BATCH_SIZE = 3
+ACCUMULATE_GRAD_BATCHES = 4  # batch=1, effective=32 (8卡)
+BATCH_SIZE = 1
 
 # Early Stopping 配置
 EARLY_STOP_PATIENCE = 40  # 延长patience观察新损失函数收敛
@@ -66,8 +66,12 @@ RESUME_CKPT = None  # 从头训练
 
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
-DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest")
-NUM_WORKERS = 8
+DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_320_nearest")
+NUM_WORKERS = 4
+
+# 单机 8 卡
+NUM_DEVICES = 8
+NUM_NODES = 1
 
 # WandB
 WANDB_PROJECT = "vesuvius-challenge"
@@ -185,7 +189,7 @@ class VesuviusModule(pl.LightningModule):
             optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
         )
         cosine_scheduler = CosineAnnealingLR(
-            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=1e-6
+            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=5e-6
         )
         scheduler = SequentialLR(
             optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[WARMUP_EPOCHS]
@@ -212,7 +216,10 @@ def main():
     model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"segresnetds_f{INIT_FILTERS}_{MODEL_INPUT_SIZE}_{timestamp}"
+    run_name = (
+        f"segresnetds_f{INIT_FILTERS}_{MODEL_INPUT_SIZE}"
+        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
+    )
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../logs/{run_name}/checkpoints",
@@ -261,7 +268,9 @@ def main():
     trainer = pl.Trainer(
         max_epochs=MAX_EPOCHS,
         accelerator="gpu",
-        devices=1,
+        devices=NUM_DEVICES,
+        num_nodes=NUM_NODES,
+        strategy="ddp_find_unused_parameters_false",
         precision=PRECISION,
         accumulate_grad_batches=ACCUMULATE_GRAD_BATCHES,
         gradient_clip_val=GRADIENT_CLIP_VAL,
@@ -286,7 +295,8 @@ def main():
     print(f"Input:       {MODEL_INPUT_SIZE}³")
     print(f"Batch:       {BATCH_SIZE}")
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
-    print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
+    print(f"Devices:     {NUM_DEVICES} (nodes={NUM_NODES})")
+    print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
     print(f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})")
     print(f"Data:        {DATA_DIR}")
     print("="*60 + "\n")
