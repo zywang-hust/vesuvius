@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """
-预处理数据到指定尺寸
+预处理数据到指定尺寸（支持上采样/下采样/不采样）
 
-- 图像：anti-aliased resize（skimage 默认 sigma）
-- 标签：Block Average + 阈值 0.3（保持连通性，避免断裂）
+- 图像：三次插值；下采样时启用 anti-aliasing
+- 标签：最近邻插值（上/下采样统一 nearest）
 
 输出目录结构:
-  npy_160/
-    images/     # 160³ float16, shape (1, D, H, W)
-    labels/     # 160³ uint8, shape (1, D, H, W)
+  npy_320/
+    images/     # 320³ float16, shape (1, D, H, W)
+    labels/     # 320³ uint8, shape (1, D, H, W)
     train.csv
 """
 
 # ==================== 硬编码配置 ====================
 DATA_DIR = "../data/raw"
-OUTPUT_DIR = "../data/npy_160_nearest"
-TARGET_SIZE = 160
-LABEL_METHOD = "nearest"  # "nearest" or "block_avg"
-LABEL_THRESHOLD = 0.3  # Block Average 阈值（仅block_avg模式使用）
+OUTPUT_DIR = "../data/npy_320_nearest"
+TARGET_SIZE = 320
 OVERWRITE = True  # 重新生成
 # ====================================================
 
@@ -37,7 +35,6 @@ os.environ['NUMEXPR_NUM_THREADS'] = '1'
 os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 from skimage.transform import resize
-from skimage.measure import block_reduce
 import tifffile
 
 
@@ -76,56 +73,31 @@ def worker_init():
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
 
 
-def downsample_image(vol: np.ndarray, target_size: int) -> np.ndarray:
-    """
-    图像下采样：cubic spline (order=3)
+def resample_image(vol: np.ndarray, target_size: int) -> np.ndarray:
+    """图像重采样到 target_size³（下采样启用 anti-aliasing）。"""
+    if vol.shape[0] == target_size:
+        return vol.astype(np.float32, copy=False)
+    anti_alias = vol.shape[0] > target_size
+    return resize(
+        vol,
+        (target_size, target_size, target_size),
+        order=3,
+        anti_aliasing=anti_alias,
+        preserve_range=True,
+    ).astype(np.float32)
 
-    nnUNet标准做法，保留边缘细节
-    """
-    from scipy.ndimage import zoom
-    scale = target_size / vol.shape[0]
-    return zoom(vol, scale, order=3).astype(np.float32)
 
-
-def downsample_label(label: np.ndarray, target_size: int, method: str = LABEL_METHOD, threshold: float = LABEL_THRESHOLD) -> np.ndarray:
-    """
-    标签下采样
-
-    method="nearest": 直接nearest插值（标准做法）
-    method="block_avg": Block Average + 阈值（保持连通性）
-    """
-    if method == "nearest":
-        # Nearest插值（标准做法）
-        return resize(
-            label,
-            (target_size, target_size, target_size),
-            order=0,  # nearest
-            anti_aliasing=False,
-            preserve_range=True,
-        ).astype(np.uint8)
-
-    # Block Average + 阈值
-    orig_size = label.shape[0]
-
-    fg_mask = (label == 1).astype(np.float32)
-    ig_mask = (label == 2).astype(np.float32)
-
-    if orig_size % target_size == 0:
-        scale = orig_size // target_size
-        fg_soft = block_reduce(fg_mask, (scale, scale, scale), np.mean)
-        ig_soft = block_reduce(ig_mask, (scale, scale, scale), np.mean)
-    else:
-        fg_soft = resize(fg_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
-        ig_soft = resize(ig_mask, (target_size,)*3, order=1, anti_aliasing=True, preserve_range=True)
-
-    fg_down = (fg_soft > threshold).astype(np.uint8)
-    ig_down = (ig_soft > threshold).astype(np.uint8)
-
-    label_down = np.zeros_like(fg_down, dtype=np.uint8)
-    label_down[fg_down == 1] = 1
-    label_down[ig_down == 1] = 2
-
-    return label_down
+def resample_label(label: np.ndarray, target_size: int) -> np.ndarray:
+    """标签重采样到 target_size³（上/下采样统一 nearest）。"""
+    if label.shape[0] == target_size:
+        return label.astype(np.uint8, copy=False)
+    return resize(
+        label,
+        (target_size, target_size, target_size),
+        order=0,  # nearest
+        anti_aliasing=False,
+        preserve_range=True,
+    ).astype(np.uint8)
 
 
 def process_single(args: tuple) -> tuple:
@@ -158,10 +130,10 @@ def process_single(args: tuple) -> tuple:
 
         orig_shape = image.shape
 
-        # 下采样
+        # 重采样
         t_resize = time.perf_counter()
-        image = downsample_image(image, target_size)
-        label = downsample_label(label, target_size)
+        image = resample_image(image, target_size)
+        label = resample_label(label, target_size)
         t_resize = time.perf_counter() - t_resize
 
         # 添加 channel 维度: (D, H, W) -> (1, D, H, W)
@@ -262,7 +234,7 @@ def main():
     print(f"            {skipped} skipped (exist), {missing} missing")
     print(f"Workers:    {num_workers}")
     print(f"Image:      cubic spline (order=3)")
-    print(f"Label:      {LABEL_METHOD}" + (f" (threshold={LABEL_THRESHOLD})" if LABEL_METHOD == "block_avg" else ""))
+    print(f"Label:      nearest (order=0)")
     print("=" * 70)
 
     if not tasks:
