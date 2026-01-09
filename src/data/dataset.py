@@ -106,14 +106,7 @@ class VesuviusDataModule(pl.LightningDataModule):
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            # [关闭] RandRotate90d - 消融实验
-            # MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
-            MT.RandRotated(
-                keys=["image", "label"],
-                range_x=0.52, range_y=0.52, range_z=0.52,
-                prob=0.5, keep_size=True,
-                mode=["bilinear", "nearest"],
-            ),
+            MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
             # [消融实验] 暂时关闭 CoarseDropout
             # MT.RandCoarseDropoutd(
             #     keys=["image"], holes=20, spatial_size=(24, 24, 24),

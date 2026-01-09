@@ -80,7 +80,7 @@ WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # Profiling（真实训练中逐步测）
-ENABLE_PROFILING = False
+ENABLE_PROFILING = True
 PROFILE_WARMUP_STEPS = 5
 PROFILE_STEPS = 50
 PROFILE_LOG_EVERY = 10
