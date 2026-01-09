@@ -449,7 +449,6 @@ def sliding_window_inference_batched(
 
                 # 立即释放 GPU 内存 (关键！避免碎片累积导致后期 OOM)
                 del patches, batch_patches, logits, probs
-                torch.cuda.empty_cache()
 
                 # 在 CPU 上反向翻转并累加 (不产生 GPU 碎片)
                 for i, ((sx, sy, sz), (flip_z, flip_y, flip_x)) in enumerate(batch_items):
@@ -597,6 +596,7 @@ def run_single_gpu(
         return []
 
     device_id = int(device.split(':')[1]) if ':' in device else 0
+    torch.cuda.set_device(device_id)
     print(f"\n[{device}] Starting inference on {len(test_files)} volumes")
     print_memory_status("Initial ", device_id)
 
@@ -625,7 +625,8 @@ def run_single_gpu(
         del pred
 
         # 清理内存
-        torch.cuda.empty_cache()
+        with torch.cuda.device(device_id):
+            torch.cuda.empty_cache()
         gc.collect()
 
         # 处理后内存状态
@@ -642,7 +643,8 @@ def run_single_gpu(
 
     # 最终清理
     del model
-    torch.cuda.empty_cache()
+    with torch.cuda.device(device_id):
+        torch.cuda.empty_cache()
     gc.collect()
 
     if test_files:
