@@ -49,7 +49,7 @@ EARLY_STOP_PATIENCE = 40  # 延长patience观察新损失函数收敛
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
-INIT_FILTERS = 48
+INIT_FILTERS = 32
 DS_DEPTH = 3  # Deep Supervision 层数
 DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
 
@@ -244,7 +244,9 @@ def main():
         verbose=True,
     )
 
-    callbacks = [checkpoint_callback, lr_monitor, early_stop]
+    callbacks = [checkpoint_callback, early_stop]
+    if is_rank0:
+        callbacks.append(lr_monitor)
 
     wandb_logger = None
     if is_rank0:
