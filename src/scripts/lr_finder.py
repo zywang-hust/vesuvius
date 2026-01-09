@@ -47,13 +47,16 @@ AMP = True
 TRAIN_BATCH_SIZE = 2
 TRAIN_ACCUMULATE_GRAD_BATCHES = 2
 NUM_DEVICES = 8
-SIMULATE_DDP = True
+
+# lr_finder 单卡配置（如 OOM，降这个）
+FINDER_BATCH_SIZE = 1
 
 VAL_RATIO = 0.2
-BATCH_SIZE = TRAIN_BATCH_SIZE
-ACCUMULATE_GRAD_BATCHES = TRAIN_ACCUMULATE_GRAD_BATCHES
-if SIMULATE_DDP:
-    ACCUMULATE_GRAD_BATCHES = TRAIN_ACCUMULATE_GRAD_BATCHES * NUM_DEVICES
+BATCH_SIZE = FINDER_BATCH_SIZE
+GLOBAL_TRAIN_BATCH = TRAIN_BATCH_SIZE * TRAIN_ACCUMULATE_GRAD_BATCHES * NUM_DEVICES
+if GLOBAL_TRAIN_BATCH % BATCH_SIZE != 0:
+    raise ValueError(f"GLOBAL_TRAIN_BATCH={GLOBAL_TRAIN_BATCH} not divisible by BATCH_SIZE={BATCH_SIZE}")
+ACCUMULATE_GRAD_BATCHES = GLOBAL_TRAIN_BATCH // BATCH_SIZE
 NUM_WORKERS = 2
 APPLY_AUG = True
 
@@ -137,7 +140,7 @@ def main():
     print("=" * 60)
     print(f"Data Dir: {DATA_DIR}")
     print(f"Device: {device}")
-    train_global = TRAIN_BATCH_SIZE * TRAIN_ACCUMULATE_GRAD_BATCHES * NUM_DEVICES
+    train_global = GLOBAL_TRAIN_BATCH
     finder_global = BATCH_SIZE * ACCUMULATE_GRAD_BATCHES
     print(f"Batch Size: {BATCH_SIZE}, Accum Steps: {ACCUMULATE_GRAD_BATCHES}")
     print(f"Train Global Batch: {train_global}, Finder Global Batch: {finder_global}")
@@ -165,6 +168,19 @@ def main():
     )
 
     model = build_model()
+    if AMP:
+        class _AmpWrapper(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x):
+                if x.is_cuda:
+                    with torch.autocast("cuda", dtype=torch.float16):
+                        return self.inner(x)
+                return self.inner(x)
+
+        model = _AmpWrapper(model)
     loss_fn = build_loss_fn()
 
     optimizer = AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
@@ -177,7 +193,7 @@ def main():
         optimizer,
         criterion,
         device=device,
-        amp=AMP,
+        amp=False,
         verbose=True,
     )
 
