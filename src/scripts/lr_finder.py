@@ -41,11 +41,19 @@ NUM_ITER = 100
 STEP_MODE = "exp"     # "exp" or "linear"
 SMOOTH_F = 0.05
 DIVERGE_TH = 5
-ACCUMULATE_GRAD_BATCHES = 2
 AMP = True
 
+# 训练端真实配置（用于对齐 8 卡全局 batch）
+TRAIN_BATCH_SIZE = 2
+TRAIN_ACCUMULATE_GRAD_BATCHES = 2
+NUM_DEVICES = 8
+SIMULATE_DDP = True
+
 VAL_RATIO = 0.2
-BATCH_SIZE = 2
+BATCH_SIZE = TRAIN_BATCH_SIZE
+ACCUMULATE_GRAD_BATCHES = TRAIN_ACCUMULATE_GRAD_BATCHES
+if SIMULATE_DDP:
+    ACCUMULATE_GRAD_BATCHES = TRAIN_ACCUMULATE_GRAD_BATCHES * NUM_DEVICES
 NUM_WORKERS = 2
 APPLY_AUG = True
 
@@ -129,7 +137,10 @@ def main():
     print("=" * 60)
     print(f"Data Dir: {DATA_DIR}")
     print(f"Device: {device}")
+    train_global = TRAIN_BATCH_SIZE * TRAIN_ACCUMULATE_GRAD_BATCHES * NUM_DEVICES
+    finder_global = BATCH_SIZE * ACCUMULATE_GRAD_BATCHES
     print(f"Batch Size: {BATCH_SIZE}, Accum Steps: {ACCUMULATE_GRAD_BATCHES}")
+    print(f"Train Global Batch: {train_global}, Finder Global Batch: {finder_global}")
     print(f"LR Range: {LEARNING_RATE} -> {END_LR} ({STEP_MODE}, iters={NUM_ITER})")
     print(f"Augment: {APPLY_AUG}")
 
