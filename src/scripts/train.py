@@ -149,9 +149,9 @@ class VesuviusModule(pl.LightningModule):
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
 
-        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
         return loss_val
 
