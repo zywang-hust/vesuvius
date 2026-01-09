@@ -39,7 +39,7 @@ from data.dataset import VesuviusDataModule
 MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 320
 MAX_EPOCHS = 200
-LEARNING_RATE = 1e-3
+LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
