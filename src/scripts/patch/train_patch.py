@@ -78,7 +78,7 @@ LABEL_SMOOTHING = 0.0
 # 验证
 VAL_RATIO = 0.2
 VAL_PATCHES = 200  # 验证时采样的 patch 数（固定种子）
-VAL_BATCH_SIZE = 8  # 验证时的 batch size（不需反向传播，可以大一些）
+VAL_BATCH_SIZE = 4  # 验证时的 batch size
 VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 
 # DataLoader
