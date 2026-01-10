@@ -52,12 +52,12 @@ IGNORE_LABEL = 2
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 400  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 500
-BATCH_SIZE = 4
-ACCUMULATE_GRAD_BATCHES = 1  # effective batch = batch * accum * num_devices = 32
+BATCH_SIZE = 6
+ACCUMULATE_GRAD_BATCHES = 1  # effective batch = batch * accum * num_devices = 48
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
-GRADIENT_CLIP_VAL = 1.0
+GRADIENT_CLIP_VAL = 5.0
 PRECISION = "16-mixed"
 
 # Early Stopping (对齐原版)
@@ -274,7 +274,7 @@ class PatchDataset(IterableDataset):
 
 
 def get_train_transforms():
-    """训练增强 (与现有配置一致)"""
+    """训练增强 (与现有配置一致 + GaussianBlur + Gamma)"""
     return MT.Compose([
         MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
         MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
@@ -287,6 +287,8 @@ def get_train_transforms():
         ),
         MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
         MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
+        MT.RandGaussianSmoothd(keys=["image"], prob=0.2, sigma_x=(0.5, 1.0), sigma_y=(0.5, 1.0), sigma_z=(0.5, 1.0)),
+        MT.RandAdjustContrastd(keys=["image"], prob=0.2, gamma=(0.8, 1.2)),
     ])
 
 
