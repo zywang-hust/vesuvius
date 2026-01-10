@@ -39,13 +39,13 @@ from data.dataset import VesuviusDataModule
 MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 320
 MAX_EPOCHS = 200
-LEARNING_RATE = 1e-4
+LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 WARMUP_EPOCHS = 10  # 200 epoch 对应缩小
-ACCUMULATE_GRAD_BATCHES = 2
-BATCH_SIZE = 2
+ACCUMULATE_GRAD_BATCHES = 1
+BATCH_SIZE = 4
 
 # Early Stopping 配置
 EARLY_STOP_PATIENCE = 20  # 200 epoch 对应缩小
@@ -81,7 +81,7 @@ WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # Profiling（真实训练中逐步测）
-ENABLE_PROFILING = False
+ENABLE_PROFILING = True
 PROFILE_WARMUP_STEPS = 5
 PROFILE_STEPS = 50
 PROFILE_LOG_EVERY = 10
@@ -443,8 +443,8 @@ def main():
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
         strategy=DDPStrategy(
-            find_unused_parameters=True,
-            static_graph=False,
+            find_unused_parameters=False,
+            static_graph=True,
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
