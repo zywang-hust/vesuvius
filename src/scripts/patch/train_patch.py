@@ -65,7 +65,9 @@ EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
 # 模型 - SwinUNETR
-FEATURE_SIZE = 48  # SwinUNETR feature size
+FEATURE_SIZE = 24  # SwinUNETR feature size (默认值)
+DROP_RATE = 0.1  # MLP dropout
+DROPOUT_PATH_RATE = 0.2  # DropPath (随机深度，Transformer 标配)
 MODEL_NAME = "swinunetr"
 
 # Loss (对齐原版)
@@ -444,10 +446,11 @@ class VesuviusPatchModule(pl.LightningModule):
         self.save_hyperparameters()
 
         self.model = SwinUNETR(
-            img_size=PATCH_SIZE,
             in_channels=1,
             out_channels=2,
             feature_size=FEATURE_SIZE,
+            drop_rate=DROP_RATE,
+            dropout_path_rate=DROPOUT_PATH_RATE,
             use_checkpoint=True,  # 节省显存
             use_v2=True,  # v2: 每个 stage 开头加残差卷积块
             downsample="mergingv2",  # 更新的下采样方式
