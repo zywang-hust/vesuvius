@@ -52,8 +52,8 @@ IGNORE_LABEL = 2
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 100  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
-BATCH_SIZE = 2
-ACCUMULATE_GRAD_BATCHES = 2  # effective batch = batch * accum * num_devices = 32
+BATCH_SIZE = 1
+ACCUMULATE_GRAD_BATCHES = 4  # effective batch = batch * accum * num_devices = 32
 LEARNING_RATE = 5e-4
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
@@ -274,6 +274,14 @@ class PatchDataset(IterableDataset):
         return (self.num_patches + self.batch_size - 1) // self.batch_size
 
 
+def gpu_mem_info(tag=""):
+    """打印 GPU 显存使用情况"""
+    if torch.cuda.is_available():
+        allocated = torch.cuda.memory_allocated() / 1024**3
+        reserved = torch.cuda.memory_reserved() / 1024**3
+        print(f"[GPU MEM] {tag}: alloc={allocated:.2f}GB, reserved={reserved:.2f}GB")
+
+
 def get_train_transforms():
     """训练增强 (与现有配置一致 + GaussianBlur + Gamma)"""
     return MT.Compose([
@@ -414,6 +422,8 @@ class PatchDataModule(pl.LightningDataModule):
         images, labels = batch
         device = self.trainer.strategy.root_device
 
+        gpu_mem_info("on_after_batch_transfer START")
+
         # 处理 numpy/tensor 兼容 (num_workers>0 时 DataLoader 自动转 Tensor)
         if isinstance(images, np.ndarray):
             images = torch.from_numpy(images).float().to(device)
@@ -422,14 +432,19 @@ class PatchDataModule(pl.LightningDataModule):
             images = images.float().to(device)
             labels = labels.to(device)
 
+        gpu_mem_info("after to(device)")
+
         if self.trainer.training:
             # 逐样本增强 - 直接在原 tensor 上操作避免显存翻倍
             for i in range(images.shape[0]):
+                gpu_mem_info(f"aug sample {i} START")
                 data = {"image": images[i], "label": labels[i]}
                 data = self.train_transforms(data)
                 images[i] = data["image"]
                 labels[i] = data["label"]
+                gpu_mem_info(f"aug sample {i} END")
 
+        gpu_mem_info("on_after_batch_transfer END")
         return images, labels.long()
 
 
@@ -447,8 +462,8 @@ class VesuviusPatchModule(pl.LightningModule):
             drop_rate=DROP_RATE,
             dropout_path_rate=DROPOUT_PATH_RATE,
             use_checkpoint=True,  # 节省显存
-            use_v2=True,  # v2: 每个 stage 开头加残差卷积块
-            downsample="mergingv2",  # 更新的下采样方式
+            use_v2=True,
+            downsample="mergingv2",
         )
 
         self.loss_fn = DiceFocalLoss(
@@ -465,13 +480,19 @@ class VesuviusPatchModule(pl.LightningModule):
         images, labels = batch
         batch_size = images.shape[0]
 
+        gpu_mem_info("training_step START")
+
         logits = self(images)
+
+        gpu_mem_info("after forward")
 
         # SwinUNETR 输出单个 tensor，无 Deep Supervision
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
         dice_val = loss_dict["dice"]
         focal_val = loss_dict["focal"]
+
+        gpu_mem_info("after loss")
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
         self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
