@@ -423,17 +423,12 @@ class PatchDataModule(pl.LightningDataModule):
             labels = labels.to(device)
 
         if self.trainer.training:
-            # 逐样本增强
-            aug_images = []
-            aug_labels = []
+            # 逐样本增强 - 直接在原 tensor 上操作避免显存翻倍
             for i in range(images.shape[0]):
                 data = {"image": images[i], "label": labels[i]}
                 data = self.train_transforms(data)
-                aug_images.append(data["image"])
-                aug_labels.append(data["label"])
-
-            images = torch.stack(aug_images)
-            labels = torch.stack(aug_labels)
+                images[i] = data["image"]
+                labels[i] = data["label"]
 
         return images, labels.long()
 
