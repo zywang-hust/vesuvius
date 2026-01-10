@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Patch-based 训练脚本 - nnUNet 风格
+Patch-based 训练脚本 - nnUNet 风格 (多卡 DDP 支持)
 
 核心特点:
 1. 原始分辨率 (320³/256³/384³) 上训练，不降采样
 2. 有放回随机采样 patch (infinite mode)
 3. 33% 前景过采样 (foreground oversampling)
 4. 67% 从已标注区域采样 (避开 ignore=2)
-5. 每 epoch 固定 250 次迭代
+5. 每 epoch 固定迭代次数
 6. 损失函数和增强与现有配置一致
+7. 支持多卡 DDP，也可退化到单卡
 """
 
 import os
@@ -26,6 +27,7 @@ from torch.utils.data import IterableDataset, DataLoader
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from pytorch_lightning.loggers import WandbLogger
+from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
@@ -48,10 +50,10 @@ OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
-ITERATIONS_PER_EPOCH = 400  # 每 epoch 的迭代次数
+ITERATIONS_PER_EPOCH = 400  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
 BATCH_SIZE = 4
-ACCUMULATE_GRAD_BATCHES = 10  # effective batch = 40
+ACCUMULATE_GRAD_BATCHES = 1  # effective batch = batch * accum * num_devices = 32
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
@@ -79,7 +81,11 @@ VAL_BATCH_SIZE = 8  # 验证时的 batch size（不需反向传播，可以大�
 VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 
 # DataLoader
-NUM_WORKERS = 4
+NUM_WORKERS = 2  # DDP 环境下减少
+
+# 多卡配置 (设为 1 则退化到单卡)
+NUM_DEVICES = 8
+NUM_NODES = 1
 
 # WandB
 WANDB_PROJECT = "vesuvius-challenge"
@@ -89,13 +95,14 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 class PatchDataset(IterableDataset):
     """
-    nnUNet 风格的 Patch 采样 Dataset
+    nnUNet 风格的 Patch 采样 Dataset (支持 DDP)
 
     特点:
     - 有放回随机采样 (每次迭代都是新的随机 patch)
     - 33% 前景过采样
     - 67% 从已标注区域采样 (避开 ignore)
     - 验证时可固定种子保证指标可比
+    - DDP: 每个 rank 使用不同的随机种子，确保数据不重复
     """
 
     def __init__(
@@ -109,6 +116,8 @@ class PatchDataset(IterableDataset):
         batch_size: int = 2,
         is_train: bool = True,
         seed: Optional[int] = None,  # 固定种子用于验证
+        rank: int = 0,  # DDP rank
+        world_size: int = 1,  # DDP world size
     ):
         self.data_dir = Path(data_dir)
         self.vol_ids = vol_ids
@@ -119,6 +128,8 @@ class PatchDataset(IterableDataset):
         self.batch_size = batch_size
         self.is_train = is_train
         self.seed = seed
+        self.rank = rank
+        self.world_size = world_size
 
         # 缓存已加载的 volumes (内存允许的话)
         self._cache = {}
@@ -220,11 +231,14 @@ class PatchDataset(IterableDataset):
 
     def __iter__(self):
         """生成器：每次迭代返回一个 batch"""
-        # 验证时固定种子，训练时不固定
+        # 验证时固定种子，训练时每个 rank 使用不同种子
         if self.seed is not None:
-            rng = np.random.RandomState(self.seed)
+            # 验证: 每个 rank 用 seed + rank，确保不重复但可复现
+            rng = np.random.RandomState(self.seed + self.rank)
         else:
-            rng = np.random.RandomState()
+            # 训练: 每个 rank 用不同的随机种子 (基于时间和 rank)
+            import time
+            rng = np.random.RandomState(int(time.time() * 1000) % (2**31) + self.rank * 10000)
 
         num_iterations = (self.num_patches + self.batch_size - 1) // self.batch_size
 
@@ -277,7 +291,7 @@ def get_train_transforms():
 
 
 class PatchDataModule(pl.LightningDataModule):
-    """Patch-based DataModule"""
+    """Patch-based DataModule (支持 DDP)"""
 
     def __init__(
         self,
@@ -306,6 +320,16 @@ class PatchDataModule(pl.LightningDataModule):
 
         self.train_transforms = get_train_transforms()
         self.val_transforms = MT.Compose([])  # 验证不做增强
+
+    def _get_rank_and_world_size(self):
+        """获取当前 DDP rank 和 world_size"""
+        if torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            world_size = torch.distributed.get_world_size()
+        else:
+            rank = 0
+            world_size = 1
+        return rank, world_size
 
     def setup(self, stage=None):
         # 加载 class_locations
@@ -339,6 +363,7 @@ class PatchDataModule(pl.LightningDataModule):
             print(f"  {shape}: {count}")
 
     def train_dataloader(self):
+        rank, world_size = self._get_rank_and_world_size()
         dataset = PatchDataset(
             data_dir=str(self.data_dir),
             vol_ids=self.train_vol_ids,
@@ -349,6 +374,8 @@ class PatchDataModule(pl.LightningDataModule):
             batch_size=self.batch_size,
             is_train=True,
             seed=None,  # 训练不固定种子
+            rank=rank,
+            world_size=world_size,
         )
         return DataLoader(
             dataset,
@@ -358,6 +385,7 @@ class PatchDataModule(pl.LightningDataModule):
         )
 
     def val_dataloader(self):
+        rank, world_size = self._get_rank_and_world_size()
         dataset = PatchDataset(
             data_dir=str(self.data_dir),
             vol_ids=self.val_vol_ids,
@@ -368,6 +396,8 @@ class PatchDataModule(pl.LightningDataModule):
             batch_size=self.val_batch_size,  # batch=8
             is_train=False,
             seed=self.val_seed,  # 固定种子保证可比
+            rank=rank,
+            world_size=world_size,
         )
         return DataLoader(
             dataset,
@@ -468,9 +498,9 @@ class VesuviusPatchModule(pl.LightningModule):
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
 
-        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=batch_size)
-        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, batch_size=batch_size)
-        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, batch_size=batch_size)
+        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
+        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
 
         return loss_val
 
@@ -517,6 +547,9 @@ class VesuviusPatchModule(pl.LightningModule):
 
 
 def main():
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_rank0 = local_rank == 0
+
     script_dir = Path(__file__).parent
     data_dir = script_dir / DATA_DIR
 
@@ -542,10 +575,13 @@ def main():
     model = VesuviusPatchModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS)
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
-    run_name = f"patch{PATCH_SIZE[0]}_fullres_f{INIT_FILTERS}_{timestamp}"
+    run_name = (
+        f"patch{PATCH_SIZE[0]}_fullres_f{INIT_FILTERS}"
+        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
+    )
 
     checkpoint_callback = ModelCheckpoint(
-        dirpath=f"../logs/{run_name}/checkpoints",
+        dirpath=f"../../logs/{run_name}/checkpoints",
         filename="epoch_{epoch:03d}_dice_{val/dice_score:.4f}",
         monitor="val/dice_score",
         mode="max",
@@ -564,21 +600,26 @@ def main():
         verbose=True,
     )
 
-    callbacks = [checkpoint_callback, lr_monitor, early_stop]
+    callbacks = [checkpoint_callback, early_stop]
+    if is_rank0:
+        callbacks.append(lr_monitor)
 
-    wandb_logger = WandbLogger(
-        entity=WANDB_ENTITY,
-        project=WANDB_PROJECT,
-        name=run_name,
-        save_dir="../logs",
-        offline=False,
-    )
-    wandb_logger.experiment.config.update({
+    wandb_logger = None
+    if is_rank0:
+        wandb_logger = WandbLogger(
+            entity=WANDB_ENTITY,
+            project=WANDB_PROJECT,
+            name=run_name,
+            save_dir="../../logs",
+            offline=False,
+        )
+
+    hparams = {
         "model": "SegResNetDS",
         "patch_size": PATCH_SIZE,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
-        "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
+        "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
         "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})",
@@ -587,18 +628,33 @@ def main():
         "ds_weights": DS_WEIGHTS,
         "iterations_per_epoch": ITERATIONS_PER_EPOCH,
         "oversample_foreground": OVERSAMPLE_FOREGROUND_PERCENT,
-    })
+        "num_devices": NUM_DEVICES,
+    }
+    if is_rank0 and wandb_logger is not None:
+        wandb_logger.log_hyperparams(hparams)
+
+    # 根据设备数选择策略
+    if NUM_DEVICES > 1:
+        strategy = DDPStrategy(
+            find_unused_parameters=False,
+            static_graph=True,
+            gradient_as_bucket_view=True,
+        )
+    else:
+        strategy = "auto"
 
     trainer = pl.Trainer(
         max_epochs=NUM_EPOCHS,
         accelerator="gpu",
-        devices=1,
+        devices=NUM_DEVICES,
+        num_nodes=NUM_NODES,
+        strategy=strategy,
         precision=PRECISION,
         accumulate_grad_batches=ACCUMULATE_GRAD_BATCHES,
         gradient_clip_val=GRADIENT_CLIP_VAL,
         gradient_clip_algorithm="norm",
         callbacks=callbacks,
-        logger=wandb_logger,
+        logger=wandb_logger if is_rank0 else False,
         log_every_n_steps=10,
         val_check_interval=1.0,
         benchmark=True,
@@ -609,13 +665,14 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     print("\n" + "="*60)
-    print(f"Patch-based Training - nnUNet Style")
+    print(f"Patch-based Training - nnUNet Style (DDP)")
     print("="*60)
     print(f"Patch Size:       {PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
     print(f"Accumulate:       {ACCUMULATE_GRAD_BATCHES}")
-    print(f"Effective Batch:  {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES}")
-    print(f"Patches/Epoch:    {ITERATIONS_PER_EPOCH * BATCH_SIZE}")
+    print(f"Devices:          {NUM_DEVICES} (nodes={NUM_NODES})")
+    print(f"Effective Batch:  {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
+    print(f"Patches/Epoch:    {ITERATIONS_PER_EPOCH * BATCH_SIZE} (per GPU)")
     print(f"Oversample FG:    {OVERSAMPLE_FOREGROUND_PERCENT * 100:.0f}%")
     print("-"*60)
     print(f"Val Patches:      {VAL_PATCHES} (fixed seed={VAL_SEED})")
@@ -629,7 +686,7 @@ def main():
     trainer.fit(model, dm)
 
     print("\nTraining completed!")
-    print(f"Checkpoints: ../logs/{run_name}/checkpoints/")
+    print(f"Checkpoints: ../../logs/{run_name}/checkpoints/")
 
 
 if __name__ == "__main__":
