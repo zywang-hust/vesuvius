@@ -41,7 +41,7 @@ from losses.dice_focal import DiceFocalLoss
 
 # ==================== 硬编码配置 ====================
 # 数据
-DATA_DIR = "../../data/npy_fullres"
+DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
@@ -559,7 +559,7 @@ def main():
     )
 
     checkpoint_callback = ModelCheckpoint(
-        dirpath=f"../../logs/{run_name}/checkpoints",
+        dirpath=f"../../../logs/{run_name}/checkpoints",
         filename="epoch_{epoch:03d}_dice_{val/dice_score:.4f}",
         monitor="val/dice_score",
         mode="max",
@@ -588,7 +588,7 @@ def main():
             entity=WANDB_ENTITY,
             project=WANDB_PROJECT,
             name=run_name,
-            save_dir="../../logs",
+            save_dir="../../../logs",
             offline=False,
         )
 
@@ -662,7 +662,7 @@ def main():
     trainer.fit(model, dm)
 
     print("\nTraining completed!")
-    print(f"Checkpoints: ../../logs/{run_name}/checkpoints/")
+    print(f"Checkpoints: ../../../logs/{run_name}/checkpoints/")
 
 
 if __name__ == "__main__":
