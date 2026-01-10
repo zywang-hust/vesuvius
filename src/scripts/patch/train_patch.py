@@ -31,7 +31,7 @@ from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
-from monai.networks.nets import SwinUNETR
+from monai.networks.nets import SegResNetDS
 import monai.transforms as MT
 
 import sys
@@ -64,11 +64,10 @@ PRECISION = "16-mixed"
 EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
-# 模型 - SwinUNETR
-FEATURE_SIZE = 24  # SwinUNETR feature size (默认值)
-DROP_RATE = 0.1  # MLP dropout
-DROPOUT_PATH_RATE = 0.2  # DropPath (随机深度，Transformer 标配)
-MODEL_NAME = "swinunetr"
+# 模型 (SegResNetDS)
+INIT_FILTERS = 32  # MONAI 默认
+DS_DEPTH = 3
+DS_WEIGHTS = [1.0, 0.5, 0.25]
 
 # Loss (对齐原版)
 FOCAL_GAMMA = 2.0
@@ -434,21 +433,18 @@ class PatchDataModule(pl.LightningDataModule):
 
 
 class VesuviusPatchModule(pl.LightningModule):
-    """Lightning Module for Patch-based Training - SwinUNETR"""
+    """Lightning Module for Patch-based Training - SegResNetDS"""
 
     def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SwinUNETR(
+        self.model = SegResNetDS(
+            spatial_dims=3,
             in_channels=1,
             out_channels=2,
-            feature_size=FEATURE_SIZE,
-            drop_rate=DROP_RATE,
-            dropout_path_rate=DROPOUT_PATH_RATE,
-            use_checkpoint=False,  # 关闭以兼容 static_graph
-            use_v2=True,
-            downsample="mergingv2",
+            init_filters=INIT_FILTERS,
+            dsdepth=DS_DEPTH,
         )
 
         self.loss_fn = DiceFocalLoss(
@@ -457,6 +453,7 @@ class VesuviusPatchModule(pl.LightningModule):
             alpha=FOCAL_ALPHA,
             label_smoothing=LABEL_SMOOTHING,
         )
+        self.ds_weights = DS_WEIGHTS
 
     def forward(self, x):
         return self.model(x)
@@ -465,13 +462,38 @@ class VesuviusPatchModule(pl.LightningModule):
         images, labels = batch
         batch_size = images.shape[0]
 
-        logits = self(images)
+        outputs = self(images)
 
-        # SwinUNETR 输出单个 tensor，无 Deep Supervision
-        loss_dict = self.loss_fn(logits, labels, return_dict=True)
-        loss_val = loss_dict["loss"]
-        dice_val = loss_dict["dice"]
-        focal_val = loss_dict["focal"]
+        # Deep Supervision
+        if isinstance(outputs, list):
+            total_loss = 0.0
+            total_dice = 0.0
+            total_focal = 0.0
+            for i, logits in enumerate(outputs):
+                if i > 0:
+                    scale = 2 ** i
+                    labels_scaled = torch.nn.functional.interpolate(
+                        labels.float(),
+                        scale_factor=1/scale,
+                        mode='nearest'
+                    ).long()
+                else:
+                    labels_scaled = labels
+
+                loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
+                total_loss += self.ds_weights[i] * loss_dict["loss"]
+                total_dice += self.ds_weights[i] * loss_dict["dice"]
+                total_focal += self.ds_weights[i] * loss_dict["focal"]
+
+            weight_sum = sum(self.ds_weights[:len(outputs)])
+            loss_val = total_loss / weight_sum
+            dice_val = total_dice / weight_sum
+            focal_val = total_focal / weight_sum
+        else:
+            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
+            loss_val = loss_dict["loss"]
+            dice_val = loss_dict["dice"]
+            focal_val = loss_dict["focal"]
 
         self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
         self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
@@ -484,6 +506,8 @@ class VesuviusPatchModule(pl.LightningModule):
         batch_size = images.shape[0]
 
         logits = self(images)
+        if isinstance(logits, list):
+            logits = logits[0]
 
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
@@ -549,7 +573,7 @@ def main():
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
     run_name = (
-        f"swinunetr_patch{PATCH_SIZE[0]}_f{FEATURE_SIZE}"
+        f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
         f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
     )
 
@@ -588,9 +612,11 @@ def main():
         )
 
     hparams = {
-        "model": "SwinUNETR",
+        "model": "SegResNetDS",
         "patch_size": PATCH_SIZE,
-        "feature_size": FEATURE_SIZE,
+        "init_filters": INIT_FILTERS,
+        "ds_depth": DS_DEPTH,
+        "ds_weights": DS_WEIGHTS,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES,
@@ -636,7 +662,7 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     print("\n" + "="*60)
-    print(f"Patch-based Training - SwinUNETR (DDP)")
+    print(f"Patch-based Training - SegResNetDS (DDP)")
     print("="*60)
     print(f"Patch Size:       {PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
@@ -649,7 +675,7 @@ def main():
     print(f"Val Patches:      {VAL_PATCHES} (fixed seed={VAL_SEED})")
     print(f"Val Batch:        {VAL_BATCH_SIZE}")
     print("-"*60)
-    print(f"Model:            SwinUNETR (feature_size={FEATURE_SIZE})")
+    print(f"Model:            SegResNetDS (filters={INIT_FILTERS}, depth={DS_DEPTH})")
     print(f"Loss:             DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
     print(f"Data:             {data_dir}")
     print("="*60 + "\n")
