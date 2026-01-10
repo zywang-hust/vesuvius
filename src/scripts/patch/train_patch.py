@@ -51,7 +51,7 @@ IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 400  # 每 epoch 的迭代次数 (每个 GPU)
-NUM_EPOCHS = 200
+NUM_EPOCHS = 500
 BATCH_SIZE = 4
 ACCUMULATE_GRAD_BATCHES = 1  # effective batch = batch * accum * num_devices = 32
 LEARNING_RATE = 1e-3
