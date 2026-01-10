@@ -449,6 +449,8 @@ class VesuviusPatchModule(pl.LightningModule):
             out_channels=2,
             feature_size=FEATURE_SIZE,
             use_checkpoint=True,  # 节省显存
+            use_v2=True,  # v2: 每个 stage 开头加残差卷积块
+            downsample="mergingv2",  # 更新的下采样方式
         )
 
         self.loss_fn = DiceFocalLoss(
