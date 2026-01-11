@@ -8,7 +8,9 @@ import os
 import sys
 import zipfile
 import gc
+import queue
 from pathlib import Path
+from threading import Thread, Lock
 from multiprocessing import Pool, cpu_count
 
 import numpy as np
@@ -317,15 +319,25 @@ def main():
     prob_cache_dir = OUTPUT_DIR / "prob_cache"
     prob_cache_dir.mkdir(exist_ok=True)
 
-    # ========== 阶段1: 双GPU并行推理 ==========
-    print("\n[Phase 1] GPU Inference...")
+    # ========== 阶段1: 双GPU动态负载均衡推理 ==========
+    print("\n[Phase 1] GPU Inference (dynamic load balancing)...")
 
-    def gpu_inference_worker(gpu_id, files, model_ref):
-        """单GPU推理worker"""
+    postprocess_tasks = []
+    task_lock = Lock()
+    pbar = None
+
+    def gpu_worker(gpu_id, model_ref, task_queue):
+        """GPU worker: 从队列取任务，动态负载均衡"""
+        nonlocal pbar
         torch.cuda.set_device(gpu_id)
         device = f"cuda:{gpu_id}"
-        tasks = []
-        for img_path in tqdm(files, desc=f"GPU{gpu_id}", position=gpu_id, leave=True):
+
+        while True:
+            try:
+                img_path = task_queue.get(timeout=0.5)
+            except queue.Empty:
+                break
+
             frag_id = img_path.stem
             image = load_volume(img_path)
             prob_map = sliding_window_inference(model_ref, image, PATCH_SIZE, STRIDE, BATCH_SIZE, device, gaussian_weight)
@@ -336,23 +348,33 @@ def main():
             del prob_map
 
             output_path = OUTPUT_DIR / f"{frag_id}.tif"
-            tasks.append((frag_id, str(prob_path), str(output_path)))
+            with task_lock:
+                postprocess_tasks.append((frag_id, str(prob_path), str(output_path)))
+                if pbar:
+                    pbar.update(1)
+
             gc.collect()
             torch.cuda.empty_cache()
-        return tasks
+            task_queue.task_done()
 
-    postprocess_tasks = []
+    task_queue = queue.Queue()
+    for f in test_files:
+        task_queue.put(f)
+
+    pbar = tqdm(total=len(test_files), desc="GPU Inference")
+
     if model_gpu1 is not None:
-        from concurrent.futures import ThreadPoolExecutor
-        mid = len(test_files) // 2
-        print(f"  GPU0: {mid} files, GPU1: {len(test_files) - mid} files")
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            future0 = executor.submit(gpu_inference_worker, 0, test_files[:mid], model_gpu0)
-            future1 = executor.submit(gpu_inference_worker, 1, test_files[mid:], model_gpu1)
-            postprocess_tasks = future0.result() + future1.result()
+        threads = [
+            Thread(target=gpu_worker, args=(0, model_gpu0, task_queue), daemon=True),
+            Thread(target=gpu_worker, args=(1, model_gpu1, task_queue), daemon=True),
+        ]
     else:
-        postprocess_tasks = gpu_inference_worker(0, test_files, model_gpu0)
+        threads = [Thread(target=gpu_worker, args=(0, model_gpu0, task_queue), daemon=True)]
+
+    for t in threads:
+        t.start()
+    task_queue.join()
+    pbar.close()
 
     # ========== 阶段2: CPU多进程后处理 ==========
     print(f"\n[Phase 2] CPU Postprocess ({NUM_POSTPROCESS_WORKERS} workers)...")
