@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
 """
-Sheetness 后处理评估脚本 (Hysteresis + Sheetness引导)
+Sheetness 后处理评估脚本 (对齐 inference_patch.py)
 
-官方说明: "thresholded the softmax output at 0.75, and run on it a modified Frangi filter"
-- 0.75阈值 → 高置信度种子
-- Frangi滤波器 → 在概率图上计算sheetness，引导扩展
-
-核心策略: Hysteresis Thresholding + Sheetness引导扩展
-1. seeds = prob > t_high (高置信度种子)
-2. sheetness = Frangi(prob) (sheet-like结构检测)
-3. candidates = (prob > t_low) & (sheetness > sheet_thresh)
-4. final = 与seeds连通的candidates
-
-流程:
-1. 随机抽取验证集样本 (npy_fullres, 原始分辨率)
-2. 滑窗推理 → 保存 prob_map 到本地
-3. 计算各种后处理策略的分数（多进程并行）
-4. 输出对比结果
+使用 Cardano 优化的 sheetness 计算，单一参数配置
 """
 
 import sys
+import gc
 import random
 from pathlib import Path
 from datetime import datetime
-from typing import List
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
 from tqdm import tqdm
@@ -32,7 +18,7 @@ import numpy as np
 import pandas as pd
 import torch
 from scipy import ndimage
-from scipy.ndimage import generate_binary_structure
+from scipy.ndimage import generate_binary_structure, gaussian_filter
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -40,7 +26,6 @@ from topometrics import TopoScore, compute_voi_metrics
 from core.metrics import compute_surface_dice_fast, compute_dice
 from core.models import build_model
 from data.dataset import split_sequential
-from postprocess.sheetness import compute_sheetness_multiscale
 
 # ============================================================
 # 配置
@@ -59,46 +44,137 @@ BATCH_SIZE = 8
 NUM_SAMPLES = 100
 RANDOM_SEED = 42
 
-# 并行配置 (208 cores = 52 workers × 4 EDT threads)
+# 并行配置
 NUM_WORKERS = 52
 EDT_THREADS = 4
 
-# ============================================================
-# 后处理配置 (细粒度搜索)
-# ============================================================
-CONFIGS = [
-    # === Baseline ===
-    {"name": "baseline_t0.5", "method": "threshold", "threshold": 0.5},
-    {"name": "hyst_0.75_0.5", "method": "hysteresis", "t_high": 0.75, "t_low": 0.5},
+# Sheetness 参数 (对齐 inference_patch.py)
+SHEETNESS_T_HIGH = 0.75
+SHEETNESS_T_LOW = 0.45
+SHEETNESS_THRESH = 0.2
+SHEETNESS_SIGMAS = [1.0, 1.5, 2.0]
+SHEETNESS_ALPHA = 0.5
+SHEETNESS_GAMMA = 0.5
 
-    # === 细粒度搜索 sheet_thresh (t_high=0.75, t_low=0.5 固定) ===
-    {"name": "sheet_0.75_0.5_s0.15", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.15,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_0.75_0.5_s0.20", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.20,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_0.75_0.5_s0.25", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.25,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_0.75_0.5_s0.30", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.30,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
 
-    # === 细粒度搜索 t_low (t_high=0.75, sheet_thresh=0.2 固定) ===
-    {"name": "sheet_0.75_0.45_s0.2", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.45, "sheet_thresh": 0.2,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_0.75_0.55_s0.2", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.55, "sheet_thresh": 0.2,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-]
+# ============================================================
+# Cardano 优化的 Sheetness (对齐 inference_patch.py)
+# ============================================================
+def _compute_eigenvalues_cardano(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz):
+    """Cardano 公式计算特征值 (float32)"""
+    I1 = (Hxx + Hyy + Hzz).astype(np.float32)
+    I2 = (Hxx * Hyy + Hyy * Hzz + Hxx * Hzz
+          - Hxy * Hxy - Hyz * Hyz - Hxz * Hxz).astype(np.float32)
+    I3 = (Hxx * (Hyy * Hzz - Hyz * Hyz)
+          - Hxy * (Hxy * Hzz - Hyz * Hxz)
+          + Hxz * (Hxy * Hyz - Hyy * Hxz)).astype(np.float32)
+
+    I1_3 = I1 / 3.0
+    p = I2 - I1 * I1_3
+    del I2
+    q = 2.0 * I1_3 ** 3 - I1_3 * (I1 * I1_3 * 2 - p) + I3
+    del I3
+
+    eps = np.float32(1e-20)
+    p = np.minimum(p, -eps)
+    sqrt_neg_p_3 = np.sqrt(-p / 3.0)
+    del p
+    cos_arg = np.clip(q / (2.0 * sqrt_neg_p_3 ** 3 + eps), -1.0, 1.0)
+    del q
+    theta = np.arccos(cos_arg) / 3.0
+    del cos_arg
+
+    two_sqrt = 2.0 * sqrt_neg_p_3
+    del sqrt_neg_p_3
+
+    l1 = two_sqrt * np.cos(theta) + I1_3
+    l2 = two_sqrt * np.cos(theta - np.float32(2.0943951)) + I1_3
+    l3 = two_sqrt * np.cos(theta - np.float32(4.1887902)) + I1_3
+    del two_sqrt, theta, I1_3
+
+    abs1, abs2, abs3 = np.abs(l1), np.abs(l2), np.abs(l3)
+    lambda1 = np.where(abs1 <= abs2, np.where(abs1 <= abs3, l1, l3), np.where(abs2 <= abs3, l2, l3))
+    lambda3 = np.where(abs1 >= abs2, np.where(abs1 >= abs3, l1, l3), np.where(abs2 >= abs3, l2, l3))
+    lambda2 = l1 + l2 + l3 - lambda1 - lambda3
+    del l1, l2, l3, abs1, abs2, abs3
+    return lambda1, lambda2, lambda3
+
+
+def compute_sheetness_multiscale(volume, sigmas, alpha=0.5, gamma=0.5):
+    """多尺度 Sheetness (Cardano 优化)"""
+    sheetness = np.zeros_like(volume, dtype=np.float32)
+    for sigma in sigmas:
+        smoothed = gaussian_filter(volume.astype(np.float32), sigma, mode='nearest')
+        gx = np.gradient(smoothed, axis=2)
+        gy = np.gradient(smoothed, axis=1)
+        gz = np.gradient(smoothed, axis=0)
+        del smoothed
+
+        scale = np.float32(sigma ** 2)
+        Hxx = np.gradient(gx, axis=2) * scale
+        Hxy = np.gradient(gx, axis=1) * scale
+        Hxz = np.gradient(gx, axis=0) * scale
+        del gx
+        Hyy = np.gradient(gy, axis=1) * scale
+        Hyz = np.gradient(gy, axis=0) * scale
+        del gy
+        Hzz = np.gradient(gz, axis=0) * scale
+        del gz
+
+        lambda1, lambda2, lambda3 = _compute_eigenvalues_cardano(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz)
+        del Hxx, Hxy, Hxz, Hyy, Hyz, Hzz
+
+        eps = np.float32(1e-10)
+        abs_lambda3 = np.abs(lambda3) + eps
+        Ra = np.abs(lambda2) / abs_lambda3
+        Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
+        del abs_lambda3
+        S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
+
+        c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
+        c = max(c, eps)
+
+        sheet_sigma = (np.exp(-(Ra ** 2) / (2 * alpha ** 2)) *
+                       (1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))) *
+                       (1.0 - np.exp(-(S ** 2) / (2 * c ** 2))))
+        del Ra, Rc, S
+        sheet_sigma[lambda3 > 0] = 0
+        del lambda1, lambda2, lambda3
+
+        sheetness = np.maximum(sheetness, sheet_sigma.astype(np.float32))
+        del sheet_sigma
+        gc.collect()
+    return sheetness
+
+
+def apply_sheetness_hysteresis(prob, t_high, t_low, sheet_thresh, sigmas, alpha, gamma):
+    """Sheetness引导的Hysteresis"""
+    struct = generate_binary_structure(3, 3)
+    sheetness = compute_sheetness_multiscale(prob, sigmas, alpha, gamma)
+    sheetness_norm = sheetness / sheetness.max() if sheetness.max() > 0 else sheetness
+    del sheetness
+
+    seeds = prob > t_high
+    candidates = (prob > t_low) & (sheetness_norm > sheet_thresh)
+    del sheetness_norm
+
+    labeled, _ = ndimage.label(candidates, structure=struct)
+    del candidates
+    seed_labels = set(np.unique(labeled[seeds])) - {0}
+    del seeds
+
+    if not seed_labels:
+        return np.zeros_like(prob, dtype=np.uint8)
+    result = np.isin(labeled, list(seed_labels)).astype(np.uint8)
+    del labeled
+    gc.collect()
+    return result
 
 
 # ============================================================
 # 滑窗推理
 # ============================================================
-def get_gaussian_weight(patch_size: int, sigma_scale: float = 1.0 / 8) -> np.ndarray:
+def get_gaussian_weight(patch_size, sigma_scale=1.0 / 8):
     ps = patch_size
     center = ps // 2
     sigma = ps * sigma_scale
@@ -108,11 +184,10 @@ def get_gaussian_weight(patch_size: int, sigma_scale: float = 1.0 / 8) -> np.nda
         np.arange(ps, dtype=np.float32),
         indexing='ij'
     )
-    gaussian = np.exp(-((zz - center)**2 + (yy - center)**2 + (xx - center)**2) / (2 * sigma**2))
-    return gaussian.astype(np.float32)
+    return np.exp(-((zz - center)**2 + (yy - center)**2 + (xx - center)**2) / (2 * sigma**2))
 
 
-def _make_starts(dim: int, patch_size: int, stride: int) -> List[int]:
+def _make_starts(dim, patch_size, stride):
     if dim <= patch_size:
         return [0]
     starts = list(range(0, dim - patch_size + 1, stride))
@@ -159,154 +234,21 @@ def sliding_window_inference(model, image, patch_size, stride, batch_size, devic
 
 
 # ============================================================
-# 后处理方法
-# ============================================================
-def apply_hysteresis_3d(prob: np.ndarray, t_high: float, t_low: float) -> np.ndarray:
-    """双阈值连通筛选"""
-    struct = generate_binary_structure(3, 3)  # 26-connectivity
-
-    strong = prob > t_high
-    weak = prob > t_low
-
-    labeled, _ = ndimage.label(weak, structure=struct)
-    strong_labels = set(np.unique(labeled[strong])) - {0}
-
-    if not strong_labels:
-        return np.zeros_like(prob, dtype=np.uint8)
-
-    result = np.isin(labeled, list(strong_labels))
-    return result.astype(np.uint8)
-
-
-def apply_sheetness_hysteresis(
-    prob: np.ndarray,
-    t_high: float,
-    t_low: float,
-    sheet_thresh: float,
-    sigmas: List[float],
-    alpha: float,
-    gamma: float,
-) -> np.ndarray:
-    """
-    Sheetness引导的Hysteresis
-
-    1. seeds = prob > t_high (高置信度种子)
-    2. sheetness = Frangi(prob)
-    3. candidates = (prob > t_low) & (sheetness_norm > sheet_thresh)
-    4. result = 与seeds连通的candidates
-    """
-    struct = generate_binary_structure(3, 3)
-
-    # 计算sheetness
-    sheetness = compute_sheetness_multiscale(
-        prob, sigmas=sigmas, alpha=alpha, gamma=gamma, bright_on_dark=True
-    )
-    if sheetness.max() > 0:
-        sheetness_norm = sheetness / sheetness.max()
-    else:
-        sheetness_norm = sheetness
-
-    # 种子: 高概率区域
-    seeds = prob > t_high
-
-    # 候选: 低概率 AND 高sheetness
-    candidates = (prob > t_low) & (sheetness_norm > sheet_thresh)
-
-    # 连通筛选: 只保留与seeds连通的candidates
-    labeled, _ = ndimage.label(candidates, structure=struct)
-    seed_labels = set(np.unique(labeled[seeds])) - {0}
-
-    if not seed_labels:
-        return np.zeros_like(prob, dtype=np.uint8)
-
-    result = np.isin(labeled, list(seed_labels))
-    return result.astype(np.uint8)
-
-
-def apply_sheetness_weighted_hysteresis(
-    prob: np.ndarray,
-    t_high: float,
-    t_low: float,
-    weight: float,
-    sigmas: List[float],
-    alpha: float,
-    gamma: float,
-) -> np.ndarray:
-    """
-    Sheetness加权概率后做Hysteresis
-
-    1. sheetness = Frangi(prob)
-    2. enhanced = prob * (1 + weight * sheetness_norm)  # 增强sheet-like区域
-    3. 在enhanced上做Hysteresis
-    """
-    # 计算sheetness
-    sheetness = compute_sheetness_multiscale(
-        prob, sigmas=sigmas, alpha=alpha, gamma=gamma, bright_on_dark=True
-    )
-    if sheetness.max() > 0:
-        sheetness_norm = sheetness / sheetness.max()
-    else:
-        sheetness_norm = sheetness
-
-    # 增强: 高sheetness区域的概率被放大
-    enhanced = prob * (1 + weight * sheetness_norm)
-    # clip到[0,1]以便阈值有意义
-    enhanced = np.clip(enhanced, 0, 1)
-
-    return apply_hysteresis_3d(enhanced, t_high, t_low)
-
-
-# ============================================================
 # 评分函数
 # ============================================================
-def compute_metrics_worker(args) -> dict:
-    vol_id, prob, label, config = args
+def compute_metrics_worker(args):
+    vol_id, prob, label = args
 
-    method = config.get("method", "threshold")
+    pred_bin = apply_sheetness_hysteresis(
+        prob, SHEETNESS_T_HIGH, SHEETNESS_T_LOW, SHEETNESS_THRESH,
+        SHEETNESS_SIGMAS, SHEETNESS_ALPHA, SHEETNESS_GAMMA
+    )
 
-    if method == "threshold":
-        pred_bin = (prob > config["threshold"]).astype(np.uint8)
-
-    elif method == "hysteresis":
-        pred_bin = apply_hysteresis_3d(prob, config["t_high"], config["t_low"])
-
-    elif method == "sheetness_hysteresis":
-        pred_bin = apply_sheetness_hysteresis(
-            prob,
-            t_high=config["t_high"],
-            t_low=config["t_low"],
-            sheet_thresh=config["sheet_thresh"],
-            sigmas=config["sigmas"],
-            alpha=config["alpha"],
-            gamma=config["gamma"],
-        )
-
-    elif method == "sheetness_weighted_hysteresis":
-        pred_bin = apply_sheetness_weighted_hysteresis(
-            prob,
-            t_high=config["t_high"],
-            t_low=config["t_low"],
-            weight=config["weight"],
-            sigmas=config["sigmas"],
-            alpha=config["alpha"],
-            gamma=config["gamma"],
-        )
-
-    else:
-        pred_bin = (prob > 0.5).astype(np.uint8)
-
-    metrics = compute_all_metrics(pred_bin, label)
-    metrics["vol_id"] = vol_id
-    metrics["config"] = config["name"]
-    return metrics
-
-
-def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
     valid = (label != 2)
     label_bin = (label == 1)
     pred_masked = pred_bin.astype(bool) & valid
 
-    results = {}
+    results = {"vol_id": vol_id}
     results["dice"] = compute_dice(pred_masked, label, ignore_label=2)
 
     try:
@@ -349,11 +291,12 @@ def main():
     PROB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'='*70}")
-    print("Sheetness + Hysteresis Evaluation")
+    print("Sheetness Evaluation (Cardano optimized)")
     print(f"{'='*70}")
     print(f"Checkpoint: {Path(CHECKPOINT).name}")
     print(f"Data: {DATA_DIR}")
-    print(f"Parallel: {NUM_WORKERS} workers x {EDT_THREADS} EDT threads = {NUM_WORKERS*EDT_THREADS} threads")
+    print(f"Params: t_high={SHEETNESS_T_HIGH}, t_low={SHEETNESS_T_LOW}, sheet_thresh={SHEETNESS_THRESH}")
+    print(f"Parallel: {NUM_WORKERS} workers x {EDT_THREADS} EDT threads")
 
     # 加载模型
     print("\nLoading model...")
@@ -419,13 +362,12 @@ def main():
     print("Phase 2: Parallel Scoring")
     print(f"{'='*70}")
 
-    tasks = [(vol_id, prob, label, config) for vol_id, prob, label in sample_data for config in CONFIGS]
-    print(f"Total tasks: {len(tasks)} ({len(sample_data)} samples x {len(CONFIGS)} configs)")
+    print(f"Total tasks: {len(sample_data)}")
 
     all_results = []
     ctx = get_context('fork')
     with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as executor:
-        futures = {executor.submit(compute_metrics_worker, t): t for t in tasks}
+        futures = {executor.submit(compute_metrics_worker, t): t for t in sample_data}
         with tqdm(total=len(futures), desc="Scoring", ncols=80) as pbar:
             for future in as_completed(futures):
                 all_results.append(future.result())
@@ -438,39 +380,16 @@ def main():
 
     df = pd.DataFrame(all_results)
 
-    # Summary
-    print(f"\n{'='*70}")
-    print("Summary (sorted by score)")
-    print(f"{'='*70}")
+    print(f"\nMean metrics over {len(df)} samples:")
+    print(f"  Score:   {df['score'].mean():.4f} ± {df['score'].std():.4f}")
+    print(f"  Topo:    {df['topo'].mean():.4f}")
+    print(f"  Surface: {df['surface'].mean():.4f}")
+    print(f"  VOI:     {df['voi'].mean():.4f}")
+    print(f"  Dice:    {df['dice'].mean():.4f}")
 
-    summary = df.groupby('config').agg({
-        'score': ['mean', 'std'],
-        'topo': 'mean',
-        'surface': 'mean',
-        'voi': 'mean',
-        'voi_merge': 'mean',
-        'voi_split': 'mean',
-        'dice': 'mean',
-    }).round(4)
-    summary.columns = ['_'.join(col).strip('_') for col in summary.columns]
-    summary = summary.sort_values('score_mean', ascending=False)
-    print(summary.to_string())
-
-    csv_path = OUTPUT_DIR / f"sheetness_hyst_eval_{timestamp}.csv"
+    csv_path = OUTPUT_DIR / f"sheetness_eval_{timestamp}.csv"
     df.to_csv(csv_path, index=False)
-    summary.to_csv(OUTPUT_DIR / f"sheetness_hyst_summary_{timestamp}.csv")
     print(f"\nSaved to: {csv_path}")
-
-    # Best config
-    best = summary.index[0]
-    baseline_score = summary.loc['baseline_t0.5', 'score_mean'] if 'baseline_t0.5' in summary.index else 0
-    print(f"\n{'='*70}")
-    print(f"Best: {best}")
-    print(f"  Score: {summary.loc[best, 'score_mean']:.4f} (delta={summary.loc[best, 'score_mean']-baseline_score:+.4f} vs baseline_t0.5)")
-    print(f"  Topo:  {summary.loc[best, 'topo_mean']:.4f}")
-    print(f"  Surf:  {summary.loc[best, 'surface_mean']:.4f}")
-    print(f"  VOI:   {summary.loc[best, 'voi_mean']:.4f}")
-    print(f"{'='*70}")
 
 
 if __name__ == "__main__":
