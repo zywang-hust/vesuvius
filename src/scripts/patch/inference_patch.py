@@ -39,10 +39,19 @@ USE_DUAL_GPU = True            # True=双GPU并行, False=单GPU
 POSTPROCESS_RM_SMALL = False
 POSTPROCESS_MIN_SIZE = 100
 
-# Hysteresis Thresholding (双阈值)
-HYSTERESIS_ENABLED = True
-HYSTERESIS_HIGH = 0.7
-HYSTERESIS_LOW = 0.5
+# Sheetness-guided Hysteresis (最佳配置)
+SHEETNESS_HYSTERESIS_ENABLED = True
+SHEETNESS_T_HIGH = 0.75
+SHEETNESS_T_LOW = 0.45
+SHEETNESS_THRESH = 0.2
+SHEETNESS_SIGMAS = [1.0, 1.5, 2.0]
+SHEETNESS_ALPHA = 0.5
+SHEETNESS_GAMMA = 0.5
+
+# 备用: 纯Hysteresis (无sheetness)
+HYSTERESIS_ENABLED = False  # 关闭，使用sheetness版本
+HYSTERESIS_HIGH = 0.75
+HYSTERESIS_LOW = 0.45
 
 # Checkpoint路径（按需修改）
 KAGGLE_CHECKPOINT = "/kaggle/input/segresnetds-patch/pytorch/default/2/epoch_183_dice_0.5794.ckpt"
@@ -240,7 +249,145 @@ def apply_hysteresis_3d(prob: np.ndarray, t_high: float, t_low: float) -> np.nda
     labeled, _ = ndimage.label(weak, structure=struct)
 
     strong_labels = set(np.unique(labeled[strong])) - {0}
+    if not strong_labels:
+        return np.zeros_like(prob, dtype=np.uint8)
     result = np.isin(labeled, list(strong_labels))
+    return result.astype(np.uint8)
+
+
+def compute_sheetness_multiscale(
+    volume: np.ndarray,
+    sigmas: List[float],
+    alpha: float = 0.5,
+    gamma: float = 0.5,
+    bright_on_dark: bool = True,
+) -> np.ndarray:
+    """
+    多尺度Sheetness滤波器 (Descoteaux et al. 2006)
+    检测sheet-like结构 (|λ1| << |λ2| ≈ |λ3|)
+    优化版本：向量化计算特征值
+    """
+    from scipy.ndimage import gaussian_filter
+    import warnings
+
+    volume = volume.astype(np.float64)
+    result = np.zeros_like(volume)
+
+    for sigma in sigmas:
+        # 高斯平滑
+        smoothed = gaussian_filter(volume, sigma=sigma, mode='nearest')
+
+        # 一阶导数
+        gx = np.gradient(smoothed, axis=2)
+        gy = np.gradient(smoothed, axis=1)
+        gz = np.gradient(smoothed, axis=0)
+
+        # 二阶导数 (Hessian分量) with gamma normalization
+        scale = sigma ** 2
+        Hxx = np.gradient(gx, axis=2) * scale
+        Hyy = np.gradient(gy, axis=1) * scale
+        Hzz = np.gradient(gz, axis=0) * scale
+        Hxy = np.gradient(gx, axis=1) * scale
+        Hxz = np.gradient(gx, axis=0) * scale
+        Hyz = np.gradient(gy, axis=0) * scale
+
+        # 向量化计算特征值
+        shape = volume.shape
+        N = np.prod(shape)
+        H = np.zeros((N, 3, 3), dtype=np.float64)
+
+        H[:, 0, 0] = Hxx.ravel()
+        H[:, 0, 1] = Hxy.ravel()
+        H[:, 0, 2] = Hxz.ravel()
+        H[:, 1, 0] = Hxy.ravel()
+        H[:, 1, 1] = Hyy.ravel()
+        H[:, 1, 2] = Hyz.ravel()
+        H[:, 2, 0] = Hxz.ravel()
+        H[:, 2, 1] = Hyz.ravel()
+        H[:, 2, 2] = Hzz.ravel()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            eigenvalues = np.linalg.eigvalsh(H)  # (N, 3), 升序
+
+        # 按绝对值排序
+        abs_eigenvalues = np.abs(eigenvalues)
+        sort_idx = np.argsort(abs_eigenvalues, axis=1)
+        row_idx = np.arange(N)[:, None]
+        sorted_eigenvalues = eigenvalues[row_idx, sort_idx]
+
+        lambda1 = sorted_eigenvalues[:, 0].reshape(shape)
+        lambda2 = sorted_eigenvalues[:, 1].reshape(shape)
+        lambda3 = sorted_eigenvalues[:, 2].reshape(shape)
+
+        # 计算sheetness
+        eps = 1e-10
+        abs_lambda3 = np.abs(lambda3) + eps
+
+        Ra = np.abs(lambda2) / abs_lambda3
+        Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
+        S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
+
+        c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
+        c = max(c, eps)
+
+        sheetness = (np.exp(-(Ra ** 2) / (2 * alpha ** 2)) *
+                     (1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))) *
+                     (1.0 - np.exp(-(S ** 2) / (2 * c ** 2))))
+
+        if bright_on_dark:
+            sheetness[lambda3 > 0] = 0
+
+        result = np.maximum(result, sheetness)
+
+    return result
+
+
+def apply_sheetness_hysteresis(
+    prob: np.ndarray,
+    t_high: float,
+    t_low: float,
+    sheet_thresh: float,
+    sigmas: List[float],
+    alpha: float,
+    gamma: float,
+) -> np.ndarray:
+    """
+    Sheetness引导的Hysteresis
+
+    1. seeds = prob > t_high (高置信度种子)
+    2. sheetness = Frangi(prob)
+    3. candidates = (prob > t_low) & (sheetness_norm > sheet_thresh)
+    4. result = 与seeds连通的candidates
+    """
+    if ndimage is None or generate_binary_structure is None:
+        raise ImportError(f"SciPy required: {_SCIPY_IMPORT_ERROR!r}")
+
+    struct = generate_binary_structure(3, 3)
+
+    # 计算sheetness
+    sheetness = compute_sheetness_multiscale(
+        prob, sigmas=sigmas, alpha=alpha, gamma=gamma, bright_on_dark=True
+    )
+    if sheetness.max() > 0:
+        sheetness_norm = sheetness / sheetness.max()
+    else:
+        sheetness_norm = sheetness
+
+    # 种子: 高概率区域
+    seeds = prob > t_high
+
+    # 候选: 低概率 AND 高sheetness
+    candidates = (prob > t_low) & (sheetness_norm > sheet_thresh)
+
+    # 连通筛选: 只保留与seeds连通的candidates
+    labeled, _ = ndimage.label(candidates, structure=struct)
+    seed_labels = set(np.unique(labeled[seeds])) - {0}
+
+    if not seed_labels:
+        return np.zeros_like(prob, dtype=np.uint8)
+
+    result = np.isin(labeled, list(seed_labels))
     return result.astype(np.uint8)
 
 
@@ -289,7 +436,18 @@ def inference_single(
         gaussian_weight=gaussian_weight
     )
 
-    if HYSTERESIS_ENABLED:
+    # 后处理: 优先使用sheetness引导的hysteresis
+    if SHEETNESS_HYSTERESIS_ENABLED:
+        pred = apply_sheetness_hysteresis(
+            prob_map,
+            t_high=SHEETNESS_T_HIGH,
+            t_low=SHEETNESS_T_LOW,
+            sheet_thresh=SHEETNESS_THRESH,
+            sigmas=SHEETNESS_SIGMAS,
+            alpha=SHEETNESS_ALPHA,
+            gamma=SHEETNESS_GAMMA,
+        )
+    elif HYSTERESIS_ENABLED:
         pred = apply_hysteresis_3d(prob_map, t_high=HYSTERESIS_HIGH, t_low=HYSTERESIS_LOW)
     else:
         pred = (prob_map > THRESHOLD).astype(np.uint8)
@@ -315,7 +473,9 @@ def main():
     print(f"Mode: {'Train Test' if USE_TRAIN_FOR_TEST else 'Submission'}")
     print(f"GPU Mode: {'Dual GPU' if USE_DUAL_GPU else 'Single GPU'}")
     print(f"Patch: {PATCH_SIZE}³, Stride: {STRIDE} (overlap=50%)")
-    if HYSTERESIS_ENABLED:
+    if SHEETNESS_HYSTERESIS_ENABLED:
+        print(f"Sheetness Hysteresis: t_high={SHEETNESS_T_HIGH}, t_low={SHEETNESS_T_LOW}, sheet_thresh={SHEETNESS_THRESH}")
+    elif HYSTERESIS_ENABLED:
         print(f"Hysteresis:  t_high={HYSTERESIS_HIGH}, t_low={HYSTERESIS_LOW}")
     else:
         print(f"Threshold: {THRESHOLD}")
