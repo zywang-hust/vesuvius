@@ -8,7 +8,7 @@ Kaggle Inference - Full-resolution Sliding Window (完全对齐训练方式)
 - Gaussian weighting (nnU-Net风格)
 - 双GPU并行
 - 无TTA（速度优化）
-- 后处理：remove_small_components (min_size=100, 26-connectivity)
+- 后处理：Sheetness-guided Hysteresis (与eval_sheetness.py完全等价)
 """
 
 import os
@@ -39,7 +39,7 @@ USE_DUAL_GPU = True            # True=双GPU并行, False=单GPU
 POSTPROCESS_RM_SMALL = False
 POSTPROCESS_MIN_SIZE = 100
 
-# Sheetness-guided Hysteresis (最佳配置)
+# Sheetness-guided Hysteresis (最佳配置，与eval_sheetness.py完全一致)
 SHEETNESS_HYSTERESIS_ENABLED = True
 SHEETNESS_T_HIGH = 0.75
 SHEETNESS_T_LOW = 0.45
@@ -102,6 +102,7 @@ except ImportError:
 
 if not USE_KAGGLE:
     from core.models import build_model
+    from postprocess.sheetness import compute_sheetness_multiscale
 else:
     from monai.networks.nets import SegResNetDS
 
@@ -117,18 +118,99 @@ else:
         else:
             raise ValueError(f"Unknown model: {name}")
 
+    # Kaggle环境: 内联 postprocess/sheetness.py 的完整实现 (与源文件完全一致)
+    from scipy.ndimage import gaussian_filter
+    import warnings
+
+    def _compute_hessian_3d(volume, sigma, gamma_normalize=True):
+        """计算3D体积的 Hessian 矩阵元素"""
+        smoothed = gaussian_filter(volume.astype(np.float64), sigma, mode='nearest')
+        gx = np.gradient(smoothed, axis=2)
+        gy = np.gradient(smoothed, axis=1)
+        gz = np.gradient(smoothed, axis=0)
+        Hxx = np.gradient(gx, axis=2)
+        Hxy = np.gradient(gx, axis=1)
+        Hxz = np.gradient(gx, axis=0)
+        Hyy = np.gradient(gy, axis=1)
+        Hyz = np.gradient(gy, axis=0)
+        Hzz = np.gradient(gz, axis=0)
+        if gamma_normalize:
+            scale_factor = sigma ** 2
+            Hxx *= scale_factor
+            Hxy *= scale_factor
+            Hxz *= scale_factor
+            Hyy *= scale_factor
+            Hyz *= scale_factor
+            Hzz *= scale_factor
+        return Hxx, Hxy, Hxz, Hyy, Hyz, Hzz
+
+    def _compute_eigenvalues_3d(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz):
+        """计算3x3对称矩阵的特征值，按绝对值排序"""
+        shape = Hxx.shape
+        N = int(np.prod(shape))
+        H = np.zeros((N, 3, 3), dtype=np.float64)
+        H[:, 0, 0] = Hxx.ravel()
+        H[:, 0, 1] = Hxy.ravel()
+        H[:, 0, 2] = Hxz.ravel()
+        H[:, 1, 0] = Hxy.ravel()
+        H[:, 1, 1] = Hyy.ravel()
+        H[:, 1, 2] = Hyz.ravel()
+        H[:, 2, 0] = Hxz.ravel()
+        H[:, 2, 1] = Hyz.ravel()
+        H[:, 2, 2] = Hzz.ravel()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            eigenvalues = np.linalg.eigvalsh(H)
+        abs_eigenvalues = np.abs(eigenvalues)
+        sort_idx = np.argsort(abs_eigenvalues, axis=1)
+        row_idx = np.arange(N)[:, None]
+        sorted_eigenvalues = eigenvalues[row_idx, sort_idx]
+        lambda1 = sorted_eigenvalues[:, 0].reshape(shape)
+        lambda2 = sorted_eigenvalues[:, 1].reshape(shape)
+        lambda3 = sorted_eigenvalues[:, 2].reshape(shape)
+        return lambda1, lambda2, lambda3
+
+    def _compute_sheetness_single_scale(volume, sigma, alpha=0.5, gamma=0.5, c=None, bright_on_dark=True):
+        """计算单尺度 Sheetness measure"""
+        Hxx, Hxy, Hxz, Hyy, Hyz, Hzz = _compute_hessian_3d(volume, sigma)
+        lambda1, lambda2, lambda3 = _compute_eigenvalues_3d(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz)
+        eps = 1e-10
+        abs_lambda3 = np.abs(lambda3) + eps
+        Ra = np.abs(lambda2) / abs_lambda3
+        Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
+        S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
+        if c is None:
+            c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
+            c = max(c, eps)
+        term1 = np.exp(-(Ra ** 2) / (2 * alpha ** 2))
+        term2 = 1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))
+        term3 = 1.0 - np.exp(-(S ** 2) / (2 * c ** 2))
+        sheetness = term1 * term2 * term3
+        if bright_on_dark:
+            sheetness[lambda3 > 0] = 0
+        else:
+            sheetness[lambda3 < 0] = 0
+        return sheetness
+
+    def compute_sheetness_multiscale(volume, sigmas=[1.0, 2.0, 3.0], alpha=0.5, gamma=0.5,
+                                      c=None, bright_on_dark=True, return_scale=False):
+        """计算多尺度 Sheetness measure"""
+        sheetness = np.zeros_like(volume, dtype=np.float64)
+        if return_scale:
+            best_scale = np.zeros_like(volume, dtype=np.float32)
+        for sigma in sigmas:
+            sheet_sigma = _compute_sheetness_single_scale(volume, sigma, alpha, gamma, c, bright_on_dark)
+            if return_scale:
+                update_mask = sheet_sigma > sheetness
+                best_scale[update_mask] = sigma
+            sheetness = np.maximum(sheetness, sheet_sigma)
+        if return_scale:
+            return sheetness, best_scale
+        return sheetness
+
 
 def get_gaussian_weight(patch_size: Tuple[int, int, int], sigma_scale: float = 1.0 / 8) -> np.ndarray:
-    """
-    生成3D高斯权重图（nnU-Net风格）
-
-    Args:
-        patch_size: (D, H, W)
-        sigma_scale: 标准差相对于patch_size的比例
-
-    Returns:
-        gaussian_weight: (D, H, W) 权重图，中心高边缘低
-    """
+    """生成3D高斯权重图（nnU-Net风格）"""
     d, h, w = patch_size
     center_d, center_h, center_w = d // 2, h // 2, w // 2
     sigma_d = d * sigma_scale
@@ -238,7 +320,7 @@ def remove_small_components(mask: np.ndarray, min_size: int) -> np.ndarray:
 
 
 def apply_hysteresis_3d(prob: np.ndarray, t_high: float, t_low: float) -> np.ndarray:
-    """双阈值连通筛选 (D,H,W)。"""
+    """双阈值连通筛选 (D,H,W)"""
     if ndimage is None or generate_binary_structure is None:
         raise ImportError(f"SciPy required for Hysteresis: {_SCIPY_IMPORT_ERROR!r}")
 
@@ -255,94 +337,6 @@ def apply_hysteresis_3d(prob: np.ndarray, t_high: float, t_low: float) -> np.nda
     return result.astype(np.uint8)
 
 
-def compute_sheetness_multiscale(
-    volume: np.ndarray,
-    sigmas: List[float],
-    alpha: float = 0.5,
-    gamma: float = 0.5,
-    bright_on_dark: bool = True,
-) -> np.ndarray:
-    """
-    多尺度Sheetness滤波器 (Descoteaux et al. 2006)
-    检测sheet-like结构 (|λ1| << |λ2| ≈ |λ3|)
-    优化版本：向量化计算特征值
-    """
-    from scipy.ndimage import gaussian_filter
-    import warnings
-
-    volume = volume.astype(np.float64)
-    result = np.zeros_like(volume)
-
-    for sigma in sigmas:
-        # 高斯平滑
-        smoothed = gaussian_filter(volume, sigma=sigma, mode='nearest')
-
-        # 一阶导数
-        gx = np.gradient(smoothed, axis=2)
-        gy = np.gradient(smoothed, axis=1)
-        gz = np.gradient(smoothed, axis=0)
-
-        # 二阶导数 (Hessian分量) with gamma normalization
-        scale = sigma ** 2
-        Hxx = np.gradient(gx, axis=2) * scale
-        Hyy = np.gradient(gy, axis=1) * scale
-        Hzz = np.gradient(gz, axis=0) * scale
-        Hxy = np.gradient(gx, axis=1) * scale
-        Hxz = np.gradient(gx, axis=0) * scale
-        Hyz = np.gradient(gy, axis=0) * scale
-
-        # 向量化计算特征值
-        shape = volume.shape
-        N = np.prod(shape)
-        H = np.zeros((N, 3, 3), dtype=np.float64)
-
-        H[:, 0, 0] = Hxx.ravel()
-        H[:, 0, 1] = Hxy.ravel()
-        H[:, 0, 2] = Hxz.ravel()
-        H[:, 1, 0] = Hxy.ravel()
-        H[:, 1, 1] = Hyy.ravel()
-        H[:, 1, 2] = Hyz.ravel()
-        H[:, 2, 0] = Hxz.ravel()
-        H[:, 2, 1] = Hyz.ravel()
-        H[:, 2, 2] = Hzz.ravel()
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            eigenvalues = np.linalg.eigvalsh(H)  # (N, 3), 升序
-
-        # 按绝对值排序
-        abs_eigenvalues = np.abs(eigenvalues)
-        sort_idx = np.argsort(abs_eigenvalues, axis=1)
-        row_idx = np.arange(N)[:, None]
-        sorted_eigenvalues = eigenvalues[row_idx, sort_idx]
-
-        lambda1 = sorted_eigenvalues[:, 0].reshape(shape)
-        lambda2 = sorted_eigenvalues[:, 1].reshape(shape)
-        lambda3 = sorted_eigenvalues[:, 2].reshape(shape)
-
-        # 计算sheetness
-        eps = 1e-10
-        abs_lambda3 = np.abs(lambda3) + eps
-
-        Ra = np.abs(lambda2) / abs_lambda3
-        Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
-        S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
-
-        c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
-        c = max(c, eps)
-
-        sheetness = (np.exp(-(Ra ** 2) / (2 * alpha ** 2)) *
-                     (1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))) *
-                     (1.0 - np.exp(-(S ** 2) / (2 * c ** 2))))
-
-        if bright_on_dark:
-            sheetness[lambda3 > 0] = 0
-
-        result = np.maximum(result, sheetness)
-
-    return result
-
-
 def apply_sheetness_hysteresis(
     prob: np.ndarray,
     t_high: float,
@@ -353,7 +347,7 @@ def apply_sheetness_hysteresis(
     gamma: float,
 ) -> np.ndarray:
     """
-    Sheetness引导的Hysteresis
+    Sheetness引导的Hysteresis (与eval_sheetness.py完全一致)
 
     1. seeds = prob > t_high (高置信度种子)
     2. sheetness = Frangi(prob)
@@ -365,7 +359,7 @@ def apply_sheetness_hysteresis(
 
     struct = generate_binary_structure(3, 3)
 
-    # 计算sheetness
+    # 计算sheetness (使用与eval_sheetness.py相同的函数)
     sheetness = compute_sheetness_multiscale(
         prob, sigmas=sigmas, alpha=alpha, gamma=gamma, bright_on_dark=True
     )
@@ -410,12 +404,7 @@ def inference_single(
     device: str,
     gaussian_weight: np.ndarray
 ) -> np.ndarray:
-    """
-    单样本推理（完整分辨率sliding window）
-
-    Returns:
-        pred: (D, H, W) binary mask {0, 1}
-    """
+    """单样本推理（完整分辨率sliding window）"""
     image = load_volume(image_path)
     if image.ndim == 4 and image.shape[0] == 1:
         image = image[0]
