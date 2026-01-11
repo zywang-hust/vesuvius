@@ -30,8 +30,8 @@ Success could unlock works of philosophy, poetry, and history that haven't been 
 ```bash
 # Training (两种方式)
 cd src/scripts
-python train.py --name my_experiment --offline    # 320³ 全图训练 (8卡 DDP)
-python train_patch.py                              # Patch 训练 (nnUNet 风格)
+python train.py --name my_experiment --offline    # 160³ 全图训练 (8卡 DDP)
+python patch/train_patch.py                        # Patch 训练 (nnUNet 风格)
 
 # Debug mode (2 batches for quick testing)
 python train.py --debug
@@ -43,12 +43,12 @@ python evaluate.py
 python postprocess_eval.py
 
 # Inference for submission (两种方式)
-python inference.py        # 全图推理 (下采样到 160³)
-python inference_patch.py  # 滑窗推理 (原始分辨率, 160³ patch)
+python inference.py              # 全图推理 (下采样到 160³)
+python patch/inference_patch.py  # 滑窗推理 (原始分辨率, 160³ patch)
 
 # Data preprocessing (resize + distance maps)
 cd src
-python -m data.preprocess --size 320 --data_dir ../data/raw --output_dir ../data/npy_320_nearest
+python -m data.preprocess --size 160 --data_dir ../data/raw --output_dir ../data/npy_160_nearest
 
 # Install metric library
 cd metrics/topological-metrics-kaggle && pip install -e .
@@ -60,26 +60,24 @@ cd metrics/topological-metrics-kaggle && pip install -e .
 src/
 ├── scripts/
 │   ├── train.py              # 160³ 全图训练 (Lightning)
-│   ├── train_patch.py        # Patch 训练 (nnUNet 风格, 原始分辨率)
-│   ├── inference.py          # 全图推理 (下采样 + TTA)
-│   ├── inference_patch.py    # 滑窗推理 (160³ patch, 50% overlap, 高斯加权)
 │   ├── evaluate.py           # 验证集评估 (TopoScore, SurfaceDice, VOI)
+│   ├── inference.py          # 全图推理 (下采样 + TTA)
 │   ├── postprocess_eval.py   # 后处理参数搜索
+│   ├── patch/                # Patch-based 训练/推理
+│   │   ├── train_patch.py    # Patch 训练 (nnUNet 风格, 原始分辨率)
+│   │   └── inference_patch.py # 滑窗推理 (160³ patch, 50% overlap, 高斯加权)
 │   └── export/               # 导出工具
 │       ├── export_patch_pred.py
 │       └── export_predictions_for_3d_view.py
 ├── core/
-│   ├── models.py             # Model factory: SegResNet, SegResNetDS, UNet, SwinUNETR
-│   ├── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
-│   └── layer_coupled_fit.py  # Layer-coupled surface fitting postprocess
+│   ├── models.py             # Model factory: SegResNet, SegResNetDS, UNet, SwinUNETR, MedNeXt
+│   └── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
 ├── data/
 │   ├── dataset.py            # Dataset, DataModule, GPU augmentation (on_after_batch_transfer)
 │   └── preprocess.py         # Volume resizing + distance map computation
 └── losses/
     ├── combined.py           # TverskyLoss (α=0.5, β=0.5) + DiceCELoss
-    ├── auf.py                # AUF (Asynchronous Unbalanced Focus) Loss
-    ├── betti_matching.py     # Betti Matching Loss (topology-aware)
-    └── supervoxel_combined.py # Supervoxel Combined Loss
+    └── dice_focal.py         # DiceFocalLoss (当前使用)
 ```
 
 **Single-file philosophy**: Each module is self-contained (<400 lines). Clear separation of concerns makes debugging and modifications straightforward.
@@ -117,26 +115,27 @@ src/
 
 #### **Augmentation Strategy** (`src/data/dataset.py`)
 Applied **on GPU** during training via MONAI transforms in `on_after_batch_transfer()`:
-- **Geometric**: RandFlipd (3 axes, 50%), RandRotate90d (xy平面, 50%)
+- **Geometric**: RandFlipd (3 axes, 50%), RandRotated (±30°/±0.52rad, 各轴)
 - **Occlusion**: RandCoarseDropoutd (20 holes × 24³, 当前消融关闭)
 - **Intensity**: RandShiftIntensityd (±0.1), RandGaussianNoised (σ=0.01)
 - **Mode**: Bilinear for images, nearest for labels to preserve discrete classes
 - **Validation**: No augmentation (empty transform compose)
 
-**注意**: RandRotated(±30°) 已移除，仅保留 RandRotate90d（无插值损失）
+**当前配置**: RandRotated(±30°) 已恢复，RandRotate90d 关闭
 
 #### **Model Architecture** (`src/core/models.py`)
 
 **Current model**: **SegResNetDS** (Deep Supervision, dsdepth=3)
 - Input: `(1, D, H, W)` → Output at training: `list[3]` = `[(B,2,160,160,160), (B,2,80,80,80), (B,2,40,40,40)]`
 - Output at inference: Full-resolution output used (index 0)
-- Parameters: `init_filters=32`, `dropout_prob=0.2`
+- Parameters: `init_filters=32` (注意: SegResNetDS 不支持 dropout_prob)
 - **Why Deep Supervision?** Multi-scale loss improves gradient flow and convergence
 
 **Alternative models available**:
-- **SegResNet**: Standard version without DS, faster single forward pass
+- **SegResNet**: Standard version without DS, faster single forward pass (supports dropout_prob)
 - **UNet**: `channels=(16, 32, 64, 128)`, `num_res_units=3` - lightweight baseline
 - **SwinUNETR**: `feature_size=48`, Swin encoder + UNet decoder, supports pretrained SSL weights
+- **MedNeXt**: ConvNeXt-based medical segmentation (2023)
 
 **Deep Supervision details**:
 - Loss computed at 3 scales with weights: `[1.0, 0.5, 0.25]`
@@ -341,18 +340,18 @@ Hardcoded in `src/scripts/train.py`:
 | Config | Value | Purpose |
 |--------|-------|---------|
 | Model | SegResNetDS | Deep Supervision (dsdepth=3) |
-| Input Size | **320³** | 升级分辨率 (原 160³) |
-| Batch Size | 1 | Per-GPU batch |
-| Accumulate Grad | 4 | Effective batch = 32 (8卡) |
-| Learning Rate | 1e-3 | Warmup-safe for FP16 |
+| Input Size | **160³** | 当前配置 |
+| Batch Size | 8 | Per-GPU batch |
+| Accumulate Grad | 1 | Effective batch = 64 (8卡) |
+| Learning Rate | 5e-4 | 8卡大batch适当降低 |
 | Weight Decay | 1e-4 | L2 regularization |
 | Precision | FP16-mixed | GPU acceleration |
-| Max Epochs | **400** | Extended training |
-| Early Stop Patience | **40 epochs** | 延长观察损失收敛 |
-| Warmup Epochs | **20** | 稳定 Focal Loss 初期梯度 |
+| Max Epochs | **12** | 快速测试配置 |
+| Early Stop Patience | **5 epochs** | 对应12 epoch训练 |
+| Warmup Epochs | **2** | 对应12 epoch训练 |
 | Gradient Clip | 1.0 (norm) | Prevent instability |
 | Optimizer | AdamW | |
-| Scheduler | Warmup (20 epochs) → CosineAnneal | |
+| Scheduler | Warmup (2 epochs) → CosineAnneal | |
 | Loss | DiceFocalLoss(γ=2.0, α=0.75) | Focal + Dice |
 | DDP | 8 GPUs | `ddp_find_unused_parameters_false` |
 
@@ -364,15 +363,15 @@ Hardcoded in `src/scripts/train.py`:
 - Prefetch factor: 4
 - Pin memory: True
 - Val ratio: 0.2 (20%)
-- Data dir: `npy_320_nearest` (原 npy_160)
+- Data dir: `npy_160_nearest`
 
-### Profiling System (新增)
+### Profiling System
 
-训练脚本包含逐步性能监控系统 (`StepProfiler` callback):
+训练脚本包含逐步性能监控系统 (`StepProfiler` callback)，默认关闭:
 
 ```python
 # train.py 配置
-ENABLE_PROFILING = True
+ENABLE_PROFILING = False
 PROFILE_WARMUP_STEPS = 5   # 跳过前5步
 PROFILE_STEPS = 50         # 记录50步
 PROFILE_LOG_EVERY = 10     # 每10步输出
@@ -391,14 +390,14 @@ PROFILE_DIR = "../logs/profile"
 
 ### 最新 Checkpoint
 ```
-logs/segresnetds_dicefocal_160_0102_1117/checkpoints/epoch_263_dice_0.5398.ckpt
+logs/segresnetds_patch160_f32_b4x8x1_0111_0624/checkpoints/
 ```
 
 ### 当前增强配置 (dataset.py)
 ```python
 RandFlipd × 3 轴 (prob=0.5)
-RandRotate90d (xy平面, prob=0.5)
-# RandRotated(±30°) 已移除
+RandRotated (±30°/±0.52rad, 各轴, prob=0.5)
+# RandRotate90d 当前关闭
 # CoarseDropout 当前关闭 (消融实验)
 RandShiftIntensityd (±0.1, prob=0.5)
 RandGaussianNoised (σ=0.01, prob=0.3)
@@ -407,10 +406,11 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 ### 实验历史 (按时间倒序)
 | Commit | 变更 | 备注 |
 |--------|------|------|
-| - | Medial Surface Recall Loss | **待测试** (train_patch.py) |
+| aa8674e | Remove D3D DCN | 移除可变形卷积，简化模型 |
+| f398a40 | 12 epochs, lr=5e-4 | 快速测试配置 |
+| 757bcb0 | Revert to SegResNetDS | 从 SwinUNETR 切回 |
+| 8014dc6 | +RandRotated(±30°), batch=4 | 恢复连续旋转增强 |
 | 5aab3f6 | Profiling + rotate90 | 启用性能监控 |
-| e9c0ffd | +RandRotate90d(xy), -RandRotated | 无插值损失 |
-| 611a0cc | -CoarseDropout | 消融实验 |
 | 37261c4 | DiceFocalLoss | 替代 TverskyLoss+DiceCE |
 
 ### 验证集分析结论
@@ -421,15 +421,13 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 
 ## Inference Strategy
 
-⚠️ **重要**: 当前 `inference.py` 使用 160³ 输入，但 `train.py` 已升级到 320³。确保推理配置与训练模型匹配。
-
 ### 全图推理 (`inference.py`)
 - 下采样到 160³ → 模型推理 → 上采样回原始分辨率
 - 8-flip TTA (z, y, x 轴组合)
 - 双卡并行 (ThreadPoolExecutor)
 - 适用于: 快速推理，显存受限场景
 
-### 滑窗推理 (`inference_patch.py`)
+### 滑窗推理 (`patch/inference_patch.py`)
 - 原始分辨率滑窗 (160³ patch, 50% overlap)
 - 高斯加权融合
 - 2-flip TTA (原始 + flip x)
@@ -448,15 +446,16 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 | File | Responsibility |
 |------|-----------------|
 | `scripts/train.py` | 160³ 全图训练 (Lightning) |
-| `scripts/train_patch.py` | Patch 训练 (nnUNet 风格) |
+| `scripts/patch/train_patch.py` | Patch 训练 (nnUNet 风格) |
 | `scripts/inference.py` | 全图推理 (下采样 + TTA) |
-| `scripts/inference_patch.py` | 滑窗推理 (160³ patch, 高斯加权) |
+| `scripts/patch/inference_patch.py` | 滑窗推理 (160³ patch, 高斯加权) |
 | `scripts/evaluate.py` | 验证集评估 (TopoScore, SurfaceDice, VOI) |
 | `scripts/postprocess_eval.py` | 后处理参数搜索 |
 | `scripts/export/` | 导出工具 (3D 视图, patch 预测) |
-| `core/models.py` | Model factory (SegResNetDS, SegResNet, UNet, SwinUNETR) |
+| `core/models.py` | Model factory (SegResNetDS, SegResNet, UNet, SwinUNETR, MedNeXt) |
 | `data/dataset.py` | Dataset, DataModule, GPU augmentation pipeline |
-| `losses/combined.py` | TverskyLoss (α=0.5, β=0.5) + DiceCELoss |
+| `losses/dice_focal.py` | DiceFocalLoss (当前使用) |
+| `losses/combined.py` | TverskyLoss + DiceCELoss (备用) |
 | `core/metrics.py` | Parallel Dice/Surface Dice computation (EDT) |
 | `data/preprocess.py` | Volume resizing, distance map computation |
 
@@ -796,10 +795,12 @@ OUT_DIR = Path("/root/lanyun-tmp/kaggle/visualizations/xxx")
 /root/lanyun-tmp/kaggle/
 ├── data/
 │   ├── raw/              # 原始 TIF (320³)
-│   ├── npy_160/          # 预处理 NPY (160³)
+│   ├── npy_160/          # 预处理 NPY (160³, bilinear)
+│   ├── npy_160_nearest/  # 预处理 NPY (160³, nearest, 当前使用)
 │   └── npy_fullres/      # 全分辨率 NPY
 ├── logs/                 # 训练日志和 checkpoints
 ├── src/scripts/          # 所有脚本
+├── src/scripts/patch/    # Patch 训练/推理脚本
 ├── visualizations/       # 可视化输出
 └── export_*/             # 导出文件
 ```
