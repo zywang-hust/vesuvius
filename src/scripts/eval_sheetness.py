@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-Sheetness 后处理评估脚本
+Sheetness 后处理评估脚本 (原始分辨率滑窗推理)
 
 流程:
-1. 随机抽取 20 个验证集样本
-2. 对每个样本推理（无TTA）→ 保存 prob_map 到本地
+1. 随机抽取 20 个验证集样本 (npy_fullres, 原始分辨率)
+2. 滑窗推理 (160³ patch, stride=80) → 保存 prob_map 到本地
 3. 计算 baseline 分数 和 sheetness 后处理分数（多进程并行）
-4. 每完成一个样本立即输出对比
+4. 输出对比结果
 
-参考: inference_patch.py, postprocess_eval.py
+参考: inference_patch.py (滑窗推理), postprocess_eval.py (并行评分)
 """
 
 import sys
 import random
 from pathlib import Path
 from datetime import datetime
+from typing import List, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
 from tqdm import tqdm
@@ -37,24 +38,28 @@ from postprocess.sheetness import compute_sheetness_multiscale
 # 配置
 # ============================================================
 CHECKPOINT = "/root/lanyun-tmp/kaggle/logs/segresnetds_patch160_f32_b4x8x1_0111_0624/checkpoints/last.ckpt"
-DATA_DIR = "/root/lanyun-tmp/kaggle/data/npy_160_nearest"
+DATA_DIR = "/root/lanyun-tmp/kaggle/data/npy_fullres"  # 原始分辨率数据
 OUTPUT_DIR = Path("/root/lanyun-tmp/kaggle/outputs/sheetness_eval")
 PROB_CACHE_DIR = OUTPUT_DIR / "prob_cache"
+
+# 滑窗推理配置
+PATCH_SIZE = 160
+STRIDE = 80  # 50% overlap
+BATCH_SIZE = 8
 
 # 评估配置
 NUM_SAMPLES = 20          # 随机抽取样本数
 RANDOM_SEED = 42          # 随机种子
 THRESHOLD = 0.5           # 二值化阈值
 
-# 并行配置（针对 ~200 核心服务器优化）
+# 并行配置
 NUM_WORKERS = 16          # 并行进程数
-EDT_THREADS = 8           # 每个进程的 EDT 线程数（总线程 = 16*8 = 128）
+EDT_THREADS = 8           # 每个进程的 EDT 线程数
 
 # ============================================================
 # Sheetness 参数（待调优）
 # ============================================================
 SHEETNESS_CONFIGS = [
-    # 配置名, sigmas, alpha, gamma, mode
     {"name": "baseline", "enabled": False},
     {"name": "sheet_s1.0_1.5_2.0_mul", "enabled": True,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5, "mode": "multiply"},
@@ -66,7 +71,94 @@ SHEETNESS_CONFIGS = [
 
 
 # ============================================================
-# 工具函数
+# 滑窗推理 (from inference_patch.py)
+# ============================================================
+def get_gaussian_weight(patch_size: int, sigma_scale: float = 1.0 / 8) -> np.ndarray:
+    """生成3D高斯权重图"""
+    ps = patch_size
+    center = ps // 2
+    sigma = ps * sigma_scale
+
+    zz, yy, xx = np.meshgrid(
+        np.arange(ps, dtype=np.float32),
+        np.arange(ps, dtype=np.float32),
+        np.arange(ps, dtype=np.float32),
+        indexing='ij'
+    )
+
+    gaussian = np.exp(
+        -((zz - center) ** 2 + (yy - center) ** 2 + (xx - center) ** 2) / (2 * sigma ** 2)
+    )
+    return gaussian.astype(np.float32)
+
+
+def _make_starts(dim: int, patch_size: int, stride: int) -> List[int]:
+    if dim <= patch_size:
+        return [0]
+    starts = list(range(0, dim - patch_size + 1, stride))
+    last = dim - patch_size
+    if starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+def sliding_window_inference(
+    model: torch.nn.Module,
+    image: np.ndarray,
+    patch_size: int,
+    stride: int,
+    batch_size: int,
+    device: str,
+    gaussian_weight: np.ndarray
+) -> np.ndarray:
+    """滑窗推理 + 高斯加权融合"""
+    d, h, w = image.shape
+    ps = patch_size
+
+    weighted_sum = np.zeros((d, h, w), dtype=np.float32)
+    weight_sum = np.zeros((d, h, w), dtype=np.float32)
+
+    z_starts = _make_starts(d, ps, stride)
+    y_starts = _make_starts(h, ps, stride)
+    x_starts = _make_starts(w, ps, stride)
+
+    patches = []
+    positions = []
+
+    for z in z_starts:
+        for y in y_starts:
+            for x in x_starts:
+                patch = image[z:z + ps, y:y + ps, x:x + ps]
+                patches.append(patch)
+                positions.append((z, y, x))
+
+    model.eval()
+    with torch.no_grad():
+        for i in range(0, len(patches), batch_size):
+            batch_patches = patches[i:i + batch_size]
+            batch_positions = positions[i:i + batch_size]
+
+            batch_tensor = torch.from_numpy(
+                np.stack(batch_patches)[:, None, :, :, :]
+            ).float().to(device)
+
+            with torch.amp.autocast('cuda'):
+                logits = model(batch_tensor)
+                if isinstance(logits, list):
+                    logits = logits[0]
+
+            probs = torch.softmax(logits, dim=1)[:, 1].cpu().numpy()
+
+            for prob, (z, y, x) in zip(probs, batch_positions):
+                weighted_sum[z:z + ps, y:y + ps, x:x + ps] += prob * gaussian_weight
+                weight_sum[z:z + ps, y:y + ps, x:x + ps] += gaussian_weight
+
+    prob_map = weighted_sum / np.maximum(weight_sum, 1e-8)
+    return prob_map
+
+
+# ============================================================
+# 评分函数
 # ============================================================
 def compute_metrics_worker(args) -> dict:
     """并行 worker: 计算单个 (样本, 配置) 的指标"""
@@ -108,7 +200,6 @@ def compute_metrics_worker(args) -> dict:
 
 def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
     """计算所有指标"""
-    # 预处理
     valid = (label != 2)
     label_bin = (label == 1)
     pred_masked = pred_bin.astype(bool) & valid
@@ -118,7 +209,7 @@ def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
     # 1. Dice
     results["dice"] = compute_dice(pred_masked, label, ignore_label=2)
 
-    # 2. Surface Dice (加速版)
+    # 2. Surface Dice
     try:
         results["surface"] = compute_surface_dice_fast(
             pred_masked.astype(bool),
@@ -126,7 +217,7 @@ def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
             tolerance=2.0,
             edt_threads=EDT_THREADS,
         )
-    except Exception as e:
+    except Exception:
         results["surface"] = 0.0
 
     # 3. VOI
@@ -142,26 +233,22 @@ def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
         results["voi"] = voi_report.voi_score
         results["voi_merge"] = voi_report.voi_merge
         results["voi_split"] = voi_report.voi_split
-    except Exception as e:
+    except Exception:
         results["voi"] = 0.0
         results["voi_merge"] = np.nan
         results["voi_split"] = np.nan
 
     # 4. TopoScore
     try:
-        # TopoScore 需要反转（计算背景的拓扑）
         topo_pr = (~pred_masked).astype(np.uint8)
         topo_gt = (~label_bin).astype(np.uint8)
         topo_report = TopoScore.compute(topo_pr, topo_gt, dims=(0, 1, 2))
         results["topo"] = topo_report.toposcore
-    except Exception as e:
+    except Exception:
         results["topo"] = 0.0
 
     # 5. Final Score
     results["score"] = 0.30 * results["topo"] + 0.35 * results["surface"] + 0.35 * results["voi"]
-
-    # 6. 前景比例
-    results["fg_ratio"] = pred_masked.sum() / valid.sum() if valid.sum() > 0 else 0
 
     return results
 
@@ -172,13 +259,12 @@ def main():
     PROB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'='*70}")
-    print("🔬 Sheetness Postprocessing Evaluation")
+    print("🔬 Sheetness Evaluation (Full-Resolution Sliding Window)")
     print(f"{'='*70}")
     print(f"Checkpoint: {Path(CHECKPOINT).name}")
-    print(f"Data: {DATA_DIR}")
-    print(f"Samples: {NUM_SAMPLES} (random seed={RANDOM_SEED})")
-    print(f"Threshold: {THRESHOLD}")
-    print(f"Configs to test: {len(SHEETNESS_CONFIGS)}")
+    print(f"Data: {DATA_DIR} (fullres)")
+    print(f"Sliding Window: {PATCH_SIZE}³, stride={STRIDE}")
+    print(f"Samples: {NUM_SAMPLES} (seed={RANDOM_SEED})")
     print(f"Parallel: {NUM_WORKERS} workers × {EDT_THREADS} EDT threads")
 
     # 加载模型
@@ -201,6 +287,9 @@ def main():
     model.eval().cuda()
     print("✓ Model loaded")
 
+    # 高斯权重
+    gaussian_weight = get_gaussian_weight(PATCH_SIZE)
+
     # 获取验证集并随机抽样
     _, _, val_images, val_labels = split_sequential(DATA_DIR, val_ratio=0.2)
     print(f"Total validation samples: {len(val_images)}")
@@ -209,35 +298,35 @@ def main():
     indices = random.sample(range(len(val_images)), min(NUM_SAMPLES, len(val_images)))
     selected_images = [val_images[i] for i in indices]
     selected_labels = [val_labels[i] for i in indices]
-    print(f"Selected {len(selected_images)} samples for evaluation")
+    print(f"Selected {len(selected_images)} samples")
 
     # ============================================================
-    # Phase 1: 推理 (GPU, 顺序执行)
+    # Phase 1: 滑窗推理 (GPU)
     # ============================================================
     print(f"\n{'='*70}")
-    print("🔮 Phase 1: Inference (GPU)")
+    print("🔮 Phase 1: Sliding Window Inference (GPU)")
     print(f"{'='*70}")
 
-    sample_data = []  # [(vol_id, prob, label), ...]
+    sample_data = []
 
     for idx, (img_path, lbl_path) in enumerate(zip(selected_images, selected_labels)):
         vol_id = Path(img_path).stem
         prob_cache_path = PROB_CACHE_DIR / f"{vol_id}_prob.npy"
 
         if prob_cache_path.exists():
-            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: loading cached prob_map")
+            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: loading cached")
             prob = np.load(prob_cache_path).astype(np.float32)
         else:
-            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: running inference...")
+            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: sliding window inference...")
             image = np.load(img_path).astype(np.float32)
+            if image.ndim == 4:
+                image = image[0]
+            if image.max() > 1.0:
+                image = image / 255.0
 
-            with torch.no_grad():
-                image_t = torch.from_numpy(image).unsqueeze(0).cuda()
-                logits = model(image_t)
-                if isinstance(logits, list):
-                    logits = logits[0]
-                prob = torch.softmax(logits, dim=1)[0, 1].cpu().numpy()
-
+            prob = sliding_window_inference(
+                model, image, PATCH_SIZE, STRIDE, BATCH_SIZE, "cuda", gaussian_weight
+            )
             np.save(prob_cache_path, prob.astype(np.float16))
 
         label = np.load(lbl_path).astype(np.uint8)
@@ -250,21 +339,19 @@ def main():
     print(f"✓ Inference complete: {len(sample_data)} samples")
 
     # ============================================================
-    # Phase 2: 并行评分 (CPU, 多进程)
+    # Phase 2: 并行评分 (CPU)
     # ============================================================
     print(f"\n{'='*70}")
     print("📊 Phase 2: Parallel Scoring (CPU)")
     print(f"{'='*70}")
 
-    # 构建所有任务: (vol_id, prob, label, config)
     tasks = []
     for vol_id, prob, label in sample_data:
         for config in SHEETNESS_CONFIGS:
             tasks.append((vol_id, prob, label, config))
 
-    print(f"Total tasks: {len(tasks)} ({len(sample_data)} samples × {len(SHEETNESS_CONFIGS)} configs)")
+    print(f"Total tasks: {len(tasks)}")
 
-    # 并行执行
     all_results = []
     ctx = get_context('fork')
     with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as executor:
@@ -280,21 +367,20 @@ def main():
     # Phase 3: 结果汇总
     # ============================================================
     print(f"\n{'='*70}")
-    print("📈 Results Summary")
+    print("📈 Results")
     print(f"{'='*70}")
 
     df = pd.DataFrame(all_results)
 
-    # 按样本输出对比
-    for vol_id in df['vol_id'].unique():
+    # 按样本输出
+    for vol_id in sorted(df['vol_id'].unique()):
         df_vol = df[df['vol_id'] == vol_id]
         baseline = df_vol[df_vol['config'] == 'baseline'].iloc[0] if 'baseline' in df_vol['config'].values else None
 
         print(f"\n{'─'*70}")
         print(f"📊 {vol_id}")
         print(f"{'─'*70}")
-        header = f"{'Config':<30} {'Score':>8} {'Topo':>8} {'Surface':>8} {'VOI':>8} {'Dice':>8}"
-        print(header)
+        print(f"{'Config':<30} {'Score':>8} {'Topo':>8} {'Surface':>8} {'VOI':>8} {'Dice':>8}")
         print("─" * 70)
 
         for _, row in df_vol.iterrows():
@@ -304,9 +390,9 @@ def main():
                 delta_str = f"({delta:+.4f})"
             print(f"{row['config']:<30} {row['score']:>8.4f} {row['topo']:>8.4f} {row['surface']:>8.4f} {row['voi']:>8.4f} {row['dice']:>8.4f} {delta_str}")
 
-    # 汇总统计
+    # 汇总
     print(f"\n{'='*70}")
-    print("📈 Summary Statistics")
+    print("📈 Summary")
     print(f"{'='*70}")
 
     summary = df.groupby('config').agg({
@@ -320,27 +406,19 @@ def main():
     summary.columns = ['_'.join(col).strip('_') for col in summary.columns]
     summary = summary.sort_values('score_mean', ascending=False)
 
-    print("\nAverage metrics by config:")
     print(summary.to_string())
 
-    # 保存结果
+    # 保存
     csv_path = OUTPUT_DIR / f"sheetness_eval_{timestamp}.csv"
     df.to_csv(csv_path, index=False)
-    print(f"\n💾 Saved detailed results to: {csv_path}")
+    summary.to_csv(OUTPUT_DIR / f"sheetness_summary_{timestamp}.csv")
+    print(f"\n💾 Saved to: {csv_path}")
 
-    summary_path = OUTPUT_DIR / f"sheetness_summary_{timestamp}.csv"
-    summary.to_csv(summary_path)
-    print(f"💾 Saved summary to: {summary_path}")
-
-    # 最佳配置
     best_config = summary.index[0]
     best_score = summary.loc[best_config, 'score_mean']
     baseline_score = summary.loc['baseline', 'score_mean'] if 'baseline' in summary.index else 0
 
-    print(f"\n{'='*70}")
-    print(f"🏆 Best config: {best_config}")
-    print(f"   Score: {best_score:.4f} (baseline: {baseline_score:.4f}, Δ={best_score-baseline_score:+.4f})")
-    print(f"{'='*70}")
+    print(f"\n🏆 Best: {best_config} (score={best_score:.4f}, Δ={best_score-baseline_score:+.4f})")
 
 
 if __name__ == "__main__":
