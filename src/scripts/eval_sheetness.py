@@ -56,56 +56,41 @@ STRIDE = 80
 BATCH_SIZE = 8
 
 # 评估配置
-NUM_SAMPLES = 50
+NUM_SAMPLES = 100
 RANDOM_SEED = 42
 
-# 并行配置 (208 cores = 52 workers × 4 EDT threads)
-NUM_WORKERS = 52
-EDT_THREADS = 4
+# 并行配置 (208 cores = 104 workers × 2 EDT threads)
+NUM_WORKERS = 104
+EDT_THREADS = 2
 
 # ============================================================
-# 后处理配置
+# 后处理配置 (细粒度搜索)
 # ============================================================
 CONFIGS = [
-    # === Baseline: 单阈值 ===
+    # === Baseline ===
     {"name": "baseline_t0.5", "method": "threshold", "threshold": 0.5},
-    {"name": "baseline_t0.6", "method": "threshold", "threshold": 0.6},
-
-    # === Hysteresis基线 (无sheetness) ===
-    # 官方用0.75作为高阈值
     {"name": "hyst_0.75_0.5", "method": "hysteresis", "t_high": 0.75, "t_low": 0.5},
-    {"name": "hyst_0.75_0.4", "method": "hysteresis", "t_high": 0.75, "t_low": 0.4},
-    {"name": "hyst_0.70_0.5", "method": "hysteresis", "t_high": 0.70, "t_low": 0.5},
-    {"name": "hyst_0.70_0.4", "method": "hysteresis", "t_high": 0.70, "t_low": 0.4},
 
-    # === Sheetness引导的Hysteresis ===
-    # 策略: seeds = prob > t_high
-    #       candidates = (prob > t_low) & (sheetness > sheet_thresh)
-    #       result = 与seeds连通的candidates
-    {"name": "sheet_hyst_0.75_0.5_s0.1", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.1,
+    # === 细粒度搜索 sheet_thresh (t_high=0.75, t_low=0.5 固定) ===
+    {"name": "sheet_0.75_0.5_s0.15", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.15,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_hyst_0.75_0.4_s0.1", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.4, "sheet_thresh": 0.1,
+    {"name": "sheet_0.75_0.5_s0.20", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.20,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_hyst_0.75_0.5_s0.2", "method": "sheetness_hysteresis",
-     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.2,
+    {"name": "sheet_0.75_0.5_s0.25", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.25,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_hyst_0.70_0.5_s0.1", "method": "sheetness_hysteresis",
-     "t_high": 0.70, "t_low": 0.5, "sheet_thresh": 0.1,
+    {"name": "sheet_0.75_0.5_s0.30", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.5, "sheet_thresh": 0.30,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
 
-    # === Sheetness加权概率后Hysteresis ===
-    # 策略: enhanced = prob * (1 + weight * sheetness_norm)
-    #       然后在enhanced上做Hysteresis
-    {"name": "sheet_weight_hyst_0.6_0.4_w0.5", "method": "sheetness_weighted_hysteresis",
-     "t_high": 0.6, "t_low": 0.4, "weight": 0.5,
+    # === 细粒度搜索 t_low (t_high=0.75, sheet_thresh=0.2 固定) ===
+    {"name": "sheet_0.75_0.45_s0.2", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.45, "sheet_thresh": 0.2,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_weight_hyst_0.6_0.4_w1.0", "method": "sheetness_weighted_hysteresis",
-     "t_high": 0.6, "t_low": 0.4, "weight": 1.0,
-     "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
-    {"name": "sheet_weight_hyst_0.7_0.5_w0.5", "method": "sheetness_weighted_hysteresis",
-     "t_high": 0.7, "t_low": 0.5, "weight": 0.5,
+    {"name": "sheet_0.75_0.55_s0.2", "method": "sheetness_hysteresis",
+     "t_high": 0.75, "t_low": 0.55, "sheet_thresh": 0.2,
      "sigmas": [1.0, 1.5, 2.0], "alpha": 0.5, "gamma": 0.5},
 ]
 
