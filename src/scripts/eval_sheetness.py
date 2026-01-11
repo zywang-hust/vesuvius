@@ -59,9 +59,9 @@ BATCH_SIZE = 8
 NUM_SAMPLES = 100
 RANDOM_SEED = 42
 
-# 并行配置 (208 cores = 104 workers × 2 EDT threads)
-NUM_WORKERS = 104
-EDT_THREADS = 2
+# 并行配置 (208 cores = 52 workers × 4 EDT threads)
+NUM_WORKERS = 52
+EDT_THREADS = 4
 
 # ============================================================
 # 后处理配置 (细粒度搜索)
