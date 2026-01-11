@@ -119,9 +119,9 @@ class VesuviusDataModule(pl.LightningDataModule):
         """训练增强 (image, label, ms 同步变换)"""
         keys = ["image", "label", "ms"]
         return MT.Compose([
-            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
-            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
-            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0, allow_missing_keys=True),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1, allow_missing_keys=True),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2, allow_missing_keys=True),
             # [关闭] RandRotate90d
             # MT.RandRotate90d(keys=keys, prob=0.5, spatial_axes=(1, 2)),
             MT.RandRotated(
@@ -130,6 +130,7 @@ class VesuviusDataModule(pl.LightningDataModule):
                 prob=0.5,
                 mode=["bilinear", "nearest", "nearest"],
                 padding_mode="zeros",
+                allow_missing_keys=True,
             ),
             # [消融实验] 暂时关闭 CoarseDropout
             # MT.RandCoarseDropoutd(
@@ -138,7 +139,7 @@ class VesuviusDataModule(pl.LightningDataModule):
             # ),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-        ], map_items=False, allow_missing_keys=True)
+        ], map_items=False)
 
     def setup(self, stage=None):
         if self.load_medial_surface:

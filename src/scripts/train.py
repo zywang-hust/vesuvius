@@ -2,7 +2,7 @@
 """
 本地训练脚本 - Vesuvius Challenge Surface Detection
 
-- Model: SegResNetDS (Deep Supervision)
+- Model: SegResNetDS_DCN (Deep Supervision + Deformable Conv at Decoder L0)
 - Loss: DiceFocalLoss (Dice + Focal)
 - Input: 160³
 - Data: ../data/npy_160
@@ -27,25 +27,24 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
 from pathlib import Path
 
-from monai.networks.nets import SegResNetDS
-
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
+from core.models import build_model
 from losses.dice_focal import DiceFocalLoss
 from data.dataset import VesuviusDataModule
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "segresnetds"
-MODEL_INPUT_SIZE = 320
+MODEL_NAME = "segresnetds_dcn"  # DCN 版本 (D3D 实现)
+MODEL_INPUT_SIZE = 160  # 160³ 输入
 MAX_EPOCHS = 200
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 WARMUP_EPOCHS = 10  # 200 epoch 对应缩小
-ACCUMULATE_GRAD_BATCHES = 1
-BATCH_SIZE = 4
+ACCUMULATE_GRAD_BATCHES = 12
+BATCH_SIZE = 3
 
 # Early Stopping 配置
 EARLY_STOP_PATIENCE = 20  # 200 epoch 对应缩小
@@ -69,19 +68,19 @@ RESUME_CKPT = None  # 从头训练
 
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
-DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_320_nearest")
+DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest")  # 160³ nearest 数据
 NUM_WORKERS = 2
 
-# 单机 8 卡
-NUM_DEVICES = 8
+# 单机 1 卡
+NUM_DEVICES = 1
 NUM_NODES = 1
 
 # WandB
 WANDB_PROJECT = "vesuvius-challenge"
 WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
-# Profiling（真实训练中逐步测）
-ENABLE_PROFILING = True
+# Profiling（关闭）
+ENABLE_PROFILING = False
 PROFILE_WARMUP_STEPS = 5
 PROFILE_STEPS = 50
 PROFILE_LOG_EVERY = 10
@@ -98,12 +97,11 @@ class VesuviusModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = SegResNetDS(
-            spatial_dims=3,
+        self.model = build_model(
+            name=MODEL_NAME,
             in_channels=1,
             out_channels=2,
             init_filters=INIT_FILTERS,
-            dsdepth=DS_DEPTH,
         )
 
         self.loss_fn = DiceFocalLoss(
@@ -442,7 +440,7 @@ def main():
         accelerator="gpu",
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
-        strategy=DDPStrategy(
+        strategy="auto" if NUM_DEVICES == 1 else DDPStrategy(
             find_unused_parameters=False,
             static_graph=True,
             gradient_as_bucket_view=True,

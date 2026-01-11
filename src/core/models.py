@@ -6,12 +6,15 @@ Supported models:
 - SwinUNETR: Swin Transformer + UNet decoder (supports pretrained weights)
 - SegResNet: Lightweight SegResNet
 - SegResNetDS: SegResNet with Deep Supervision
+- SegResNetDS_DCN: SegResNetDS with Deformable Conv at Decoder L0
 - MedNeXt: ConvNeXt-based medical segmentation (2023)
 """
 
 import torch
+import torch.nn as nn
 from pathlib import Path
 from monai.networks.nets import UNet, SwinUNETR, SegResNet, SegResNetDS, MedNeXt
+from core.dcn.modules.deform_conv import DeformConvPack
 
 # Pretrained weight paths
 PRETRAINED_DIR = Path(__file__).parent.parent / "pretrained"
@@ -181,6 +184,34 @@ def build_model(
             dsdepth=3,  # 3层 deep supervision
         )
 
+    elif name == "segresnetds_dcn":
+        # SegResNetDS with Deformable Conv at Decoder L0
+        # 方案 A: 在 Decoder L0 最后一个 block 的 conv2 使用 DeformConvPack
+        model = SegResNetDS(
+            spatial_dims=3,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            init_filters=init_filters,
+            dsdepth=3,
+        )
+
+        # 获取原 conv2 的参数
+        orig_conv2 = model.up_layers[0].blocks[0].conv2
+        in_ch = orig_conv2.in_channels   # 128
+        out_ch = orig_conv2.out_channels  # 128
+
+        # 替换为 DeformConvPack (D3D 实现)
+        model.up_layers[0].blocks[0].conv2 = DeformConvPack(
+            in_channels=in_ch,
+            out_channels=out_ch,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+
+        return model
+
     elif name == "mednext":
         # MedNeXt - ConvNeXt-based (2023)，使用默认参数
         return MedNeXt(
@@ -191,7 +222,7 @@ def build_model(
         )
 
     else:
-        raise ValueError(f"Unknown model: {name}. Choose 'unet', 'swinunetr', 'segresnet', 'segresnetds', or 'mednext'.")
+        raise ValueError(f"Unknown model: {name}. Choose 'unet', 'swinunetr', 'segresnet', 'segresnetds', 'segresnetds_dcn', or 'mednext'.")
 
 
 def get_model_info(model: torch.nn.Module) -> dict:
