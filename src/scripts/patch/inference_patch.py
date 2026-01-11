@@ -38,7 +38,8 @@ INIT_FILTERS = 32
 PATCH_SIZE = 160
 STRIDE = 80
 BATCH_SIZE = 8
-NUM_POSTPROCESS_WORKERS = 4  # Kaggle 4核
+NUM_POSTPROCESS_WORKERS = 4
+USE_DUAL_GPU = True
 # ================================================
 
 # 路径配置
@@ -273,7 +274,7 @@ def postprocess_worker(args):
 
 def main():
     print("=" * 60)
-    print("Inference: Batch GPU + Parallel CPU Postprocess")
+    print("Inference: Dual GPU + Parallel CPU Postprocess")
     print("=" * 60)
 
     gaussian_weight = get_gaussian_weight(PATCH_SIZE)
@@ -286,7 +287,19 @@ def main():
 
     model = SegResNetDS(spatial_dims=3, in_channels=1, out_channels=2, init_filters=init_filters, dsdepth=3)
     model.load_state_dict(state_dict)
-    model.eval().cuda()
+    model.eval()
+
+    # 双卡设置
+    if USE_DUAL_GPU and torch.cuda.device_count() >= 2:
+        print("Using 2 GPUs")
+        model_gpu0 = model.to("cuda:0")
+        model_gpu1 = SegResNetDS(spatial_dims=3, in_channels=1, out_channels=2, init_filters=init_filters, dsdepth=3)
+        model_gpu1.load_state_dict(state_dict)
+        model_gpu1.to("cuda:1").eval()
+    else:
+        print("Using 1 GPU")
+        model_gpu0 = model.to("cuda:0")
+        model_gpu1 = None
 
     # 扫描文件
     test_files = sorted(list(TEST_DIR.glob("*.tif")) + list(TEST_DIR.glob("*.npy")) + list(TEST_DIR.glob("*.npz")))
@@ -294,7 +307,6 @@ def main():
         print("No test files!")
         return
 
-    # 限制文件数
     if USE_TRAIN_FOR_TEST and len(test_files) > 50:
         test_files = test_files[:50]
     if not USE_KAGGLE and len(test_files) > 6:
@@ -302,31 +314,47 @@ def main():
 
     print(f"Files: {len(test_files)}, Workers: {NUM_POSTPROCESS_WORKERS}")
 
-    # 临时目录存储 prob_maps
     prob_cache_dir = OUTPUT_DIR / "prob_cache"
     prob_cache_dir.mkdir(exist_ok=True)
 
-    # ========== 阶段1: GPU 批量推理 ==========
+    # ========== 阶段1: 双GPU并行推理 ==========
     print("\n[Phase 1] GPU Inference...")
+
+    def gpu_inference_worker(gpu_id, files, model_ref):
+        """单GPU推理worker"""
+        torch.cuda.set_device(gpu_id)
+        device = f"cuda:{gpu_id}"
+        tasks = []
+        for img_path in tqdm(files, desc=f"GPU{gpu_id}", position=gpu_id, leave=True):
+            frag_id = img_path.stem
+            image = load_volume(img_path)
+            prob_map = sliding_window_inference(model_ref, image, PATCH_SIZE, STRIDE, BATCH_SIZE, device, gaussian_weight)
+            del image
+
+            prob_path = prob_cache_dir / f"{frag_id}_prob.npy"
+            np.save(prob_path, prob_map.astype(np.float16))
+            del prob_map
+
+            output_path = OUTPUT_DIR / f"{frag_id}.tif"
+            tasks.append((frag_id, str(prob_path), str(output_path)))
+            gc.collect()
+            torch.cuda.empty_cache()
+        return tasks
+
     postprocess_tasks = []
+    if model_gpu1 is not None:
+        from concurrent.futures import ThreadPoolExecutor
+        mid = len(test_files) // 2
+        print(f"  GPU0: {mid} files, GPU1: {len(test_files) - mid} files")
 
-    for img_path in tqdm(test_files, desc="GPU Inference"):
-        frag_id = img_path.stem
-        image = load_volume(img_path)
-        prob_map = sliding_window_inference(model, image, PATCH_SIZE, STRIDE, BATCH_SIZE, "cuda", gaussian_weight)
-        del image
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            future0 = executor.submit(gpu_inference_worker, 0, test_files[:mid], model_gpu0)
+            future1 = executor.submit(gpu_inference_worker, 1, test_files[mid:], model_gpu1)
+            postprocess_tasks = future0.result() + future1.result()
+    else:
+        postprocess_tasks = gpu_inference_worker(0, test_files, model_gpu0)
 
-        # 保存 prob_map 到临时文件
-        prob_path = prob_cache_dir / f"{frag_id}_prob.npy"
-        np.save(prob_path, prob_map.astype(np.float16))  # float16 节省空间
-        del prob_map
-
-        output_path = OUTPUT_DIR / f"{frag_id}.tif"
-        postprocess_tasks.append((frag_id, str(prob_path), str(output_path)))
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    # ========== 阶段2: CPU 多进程后处理 ==========
+    # ========== 阶段2: CPU多进程后处理 ==========
     print(f"\n[Phase 2] CPU Postprocess ({NUM_POSTPROCESS_WORKERS} workers)...")
 
     predictions = []
@@ -335,7 +363,6 @@ def main():
                            total=len(postprocess_tasks), desc="Postprocess"):
             predictions.append(f"{frag_id}.tif")
 
-    # 清理临时目录
     prob_cache_dir.rmdir()
 
     # ========== 打包 ==========
