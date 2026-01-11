@@ -5,7 +5,7 @@ Sheetness 后处理评估脚本
 流程:
 1. 随机抽取 20 个验证集样本
 2. 对每个样本推理（无TTA）→ 保存 prob_map 到本地
-3. 计算 baseline 分数 和 sheetness 后处理分数
+3. 计算 baseline 分数 和 sheetness 后处理分数（多进程并行）
 4. 每完成一个样本立即输出对比
 
 参考: inference_patch.py, postprocess_eval.py
@@ -15,6 +15,9 @@ import sys
 import random
 from pathlib import Path
 from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
+from tqdm import tqdm
 
 import numpy as np
 import pandas as pd
@@ -42,7 +45,10 @@ PROB_CACHE_DIR = OUTPUT_DIR / "prob_cache"
 NUM_SAMPLES = 20          # 随机抽取样本数
 RANDOM_SEED = 42          # 随机种子
 THRESHOLD = 0.5           # 二值化阈值
-EDT_THREADS = 8           # Surface Dice EDT 线程数
+
+# 并行配置（针对 ~200 核心服务器优化）
+NUM_WORKERS = 16          # 并行进程数
+EDT_THREADS = 8           # 每个进程的 EDT 线程数（总线程 = 16*8 = 128）
 
 # ============================================================
 # Sheetness 参数（待调优）
@@ -62,40 +68,42 @@ SHEETNESS_CONFIGS = [
 # ============================================================
 # 工具函数
 # ============================================================
-def apply_sheetness(prob: np.ndarray, config: dict) -> np.ndarray:
-    """应用 sheetness 后处理"""
-    if not config.get("enabled", False):
-        return prob
+def compute_metrics_worker(args) -> dict:
+    """并行 worker: 计算单个 (样本, 配置) 的指标"""
+    vol_id, prob, label, config = args
 
-    # 计算多尺度 sheetness
-    sheetness = compute_sheetness_multiscale(
-        prob,
-        sigmas=config["sigmas"],
-        alpha=config["alpha"],
-        gamma=config["gamma"],
-        bright_on_dark=True,
-    )
+    # 应用 sheetness 后处理
+    if config.get("enabled", False):
+        sheetness = compute_sheetness_multiscale(
+            prob,
+            sigmas=config["sigmas"],
+            alpha=config["alpha"],
+            gamma=config["gamma"],
+            bright_on_dark=True,
+        )
+        if sheetness.max() > 0:
+            sheetness_norm = sheetness / sheetness.max()
+        else:
+            sheetness_norm = sheetness
 
-    # 归一化
-    if sheetness.max() > 0:
-        sheetness_norm = sheetness / sheetness.max()
+        mode = config.get("mode", "multiply")
+        if mode == "multiply":
+            enhanced = prob * sheetness_norm
+        elif mode == "soft_gate":
+            gate = np.clip(sheetness_norm * 2, 0, 1)
+            enhanced = prob * gate
+        else:
+            enhanced = prob
+
+        pred_bin = (enhanced > THRESHOLD).astype(np.uint8)
     else:
-        sheetness_norm = sheetness
+        pred_bin = (prob > THRESHOLD).astype(np.uint8)
 
-    # 融合模式
-    mode = config.get("mode", "multiply")
-    if mode == "multiply":
-        enhanced = prob * sheetness_norm
-    elif mode == "soft_gate":
-        gate = np.clip(sheetness_norm * 2, 0, 1)
-        enhanced = prob * gate
-    elif mode == "weighted":
-        weight = config.get("weight", 0.5)
-        enhanced = weight * sheetness_norm + (1 - weight) * prob
-    else:
-        enhanced = prob
-
-    return enhanced
+    # 计算指标
+    metrics = compute_all_metrics(pred_bin, label)
+    metrics["vol_id"] = vol_id
+    metrics["config"] = config["name"]
+    return metrics
 
 
 def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
@@ -158,29 +166,6 @@ def compute_all_metrics(pred_bin: np.ndarray, label: np.ndarray) -> dict:
     return results
 
 
-def print_comparison(vol_id: str, baseline: dict, sheetness_results: dict):
-    """打印单个样本的对比结果"""
-    print(f"\n{'─'*70}")
-    print(f"📊 {vol_id}")
-    print(f"{'─'*70}")
-
-    # 表头
-    header = f"{'Config':<30} {'Score':>8} {'Topo':>8} {'Surface':>8} {'VOI':>8} {'Dice':>8}"
-    print(header)
-    print("─" * 70)
-
-    # Baseline
-    b = baseline
-    print(f"{'baseline':<30} {b['score']:>8.4f} {b['topo']:>8.4f} {b['surface']:>8.4f} {b['voi']:>8.4f} {b['dice']:>8.4f}")
-
-    # Sheetness configs
-    for name, metrics in sheetness_results.items():
-        m = metrics
-        delta = m['score'] - b['score']
-        delta_str = f"({delta:+.4f})" if delta != 0 else ""
-        print(f"{name:<30} {m['score']:>8.4f} {m['topo']:>8.4f} {m['surface']:>8.4f} {m['voi']:>8.4f} {m['dice']:>8.4f} {delta_str}")
-
-
 def main():
     timestamp = datetime.now().strftime("%m%d_%H%M")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -194,6 +179,7 @@ def main():
     print(f"Samples: {NUM_SAMPLES} (random seed={RANDOM_SEED})")
     print(f"Threshold: {THRESHOLD}")
     print(f"Configs to test: {len(SHEETNESS_CONFIGS)}")
+    print(f"Parallel: {NUM_WORKERS} workers × {EDT_THREADS} EDT threads")
 
     # 加载模型
     print("\n📥 Loading model...")
@@ -225,26 +211,24 @@ def main():
     selected_labels = [val_labels[i] for i in indices]
     print(f"Selected {len(selected_images)} samples for evaluation")
 
-    # 存储所有结果
-    all_results = []
-
+    # ============================================================
+    # Phase 1: 推理 (GPU, 顺序执行)
+    # ============================================================
     print(f"\n{'='*70}")
-    print("🚀 Starting evaluation...")
+    print("🔮 Phase 1: Inference (GPU)")
     print(f"{'='*70}")
 
-    # 逐样本处理
+    sample_data = []  # [(vol_id, prob, label), ...]
+
     for idx, (img_path, lbl_path) in enumerate(zip(selected_images, selected_labels)):
         vol_id = Path(img_path).stem
-        print(f"\n[{idx+1}/{len(selected_images)}] Processing {vol_id}...")
-
-        # Step 1: 推理（或从缓存加载）
         prob_cache_path = PROB_CACHE_DIR / f"{vol_id}_prob.npy"
 
         if prob_cache_path.exists():
-            print(f"  ⏩ Loading cached prob_map...")
-            prob = np.load(prob_cache_path)
+            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: loading cached prob_map")
+            prob = np.load(prob_cache_path).astype(np.float32)
         else:
-            print(f"  🔮 Running inference...")
+            print(f"[{idx+1}/{len(selected_images)}] {vol_id}: running inference...")
             image = np.load(img_path).astype(np.float32)
 
             with torch.no_grad():
@@ -254,58 +238,76 @@ def main():
                     logits = logits[0]
                 prob = torch.softmax(logits, dim=1)[0, 1].cpu().numpy()
 
-            # 保存缓存
             np.save(prob_cache_path, prob.astype(np.float16))
-            print(f"  💾 Saved prob_map to cache")
 
-        # 加载 label
         label = np.load(lbl_path).astype(np.uint8)
         if label.ndim == 4:
             label = label[0]
 
-        # Step 2: 计算 baseline 分数
-        pred_baseline = (prob > THRESHOLD).astype(np.uint8)
-        baseline_metrics = compute_all_metrics(pred_baseline, label)
+        sample_data.append((vol_id, prob, label))
 
-        # Step 3: 计算各 sheetness 配置的分数
-        sheetness_results = {}
+    torch.cuda.empty_cache()
+    print(f"✓ Inference complete: {len(sample_data)} samples")
 
+    # ============================================================
+    # Phase 2: 并行评分 (CPU, 多进程)
+    # ============================================================
+    print(f"\n{'='*70}")
+    print("📊 Phase 2: Parallel Scoring (CPU)")
+    print(f"{'='*70}")
+
+    # 构建所有任务: (vol_id, prob, label, config)
+    tasks = []
+    for vol_id, prob, label in sample_data:
         for config in SHEETNESS_CONFIGS:
-            if not config.get("enabled", False):
-                continue
+            tasks.append((vol_id, prob, label, config))
 
-            config_name = config["name"]
+    print(f"Total tasks: {len(tasks)} ({len(sample_data)} samples × {len(SHEETNESS_CONFIGS)} configs)")
 
-            # 应用 sheetness
-            enhanced = apply_sheetness(prob, config)
-            pred_sheet = (enhanced > THRESHOLD).astype(np.uint8)
+    # 并行执行
+    all_results = []
+    ctx = get_context('fork')
+    with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as executor:
+        futures = {executor.submit(compute_metrics_worker, t): t for t in tasks}
 
-            # 计算指标
-            metrics = compute_all_metrics(pred_sheet, label)
-            sheetness_results[config_name] = metrics
+        with tqdm(total=len(futures), desc="Scoring", ncols=80) as pbar:
+            for future in as_completed(futures):
+                result = future.result()
+                all_results.append(result)
+                pbar.update(1)
 
-        # Step 4: 立即输出对比
-        print_comparison(vol_id, baseline_metrics, sheetness_results)
+    # ============================================================
+    # Phase 3: 结果汇总
+    # ============================================================
+    print(f"\n{'='*70}")
+    print("📈 Results Summary")
+    print(f"{'='*70}")
 
-        # 记录结果
-        baseline_metrics["vol_id"] = vol_id
-        baseline_metrics["config"] = "baseline"
-        all_results.append(baseline_metrics)
+    df = pd.DataFrame(all_results)
 
-        for config_name, metrics in sheetness_results.items():
-            metrics["vol_id"] = vol_id
-            metrics["config"] = config_name
-            all_results.append(metrics)
+    # 按样本输出对比
+    for vol_id in df['vol_id'].unique():
+        df_vol = df[df['vol_id'] == vol_id]
+        baseline = df_vol[df_vol['config'] == 'baseline'].iloc[0] if 'baseline' in df_vol['config'].values else None
 
-        # 清理显存
-        torch.cuda.empty_cache()
+        print(f"\n{'─'*70}")
+        print(f"📊 {vol_id}")
+        print(f"{'─'*70}")
+        header = f"{'Config':<30} {'Score':>8} {'Topo':>8} {'Surface':>8} {'VOI':>8} {'Dice':>8}"
+        print(header)
+        print("─" * 70)
+
+        for _, row in df_vol.iterrows():
+            delta_str = ""
+            if baseline is not None and row['config'] != 'baseline':
+                delta = row['score'] - baseline['score']
+                delta_str = f"({delta:+.4f})"
+            print(f"{row['config']:<30} {row['score']:>8.4f} {row['topo']:>8.4f} {row['surface']:>8.4f} {row['voi']:>8.4f} {row['dice']:>8.4f} {delta_str}")
 
     # 汇总统计
     print(f"\n{'='*70}")
     print("📈 Summary Statistics")
     print(f"{'='*70}")
-
-    df = pd.DataFrame(all_results)
 
     summary = df.groupby('config').agg({
         'score': ['mean', 'std'],
@@ -315,7 +317,6 @@ def main():
         'dice': 'mean',
     }).round(4)
 
-    # 展平列名
     summary.columns = ['_'.join(col).strip('_') for col in summary.columns]
     summary = summary.sort_values('score_mean', ascending=False)
 
