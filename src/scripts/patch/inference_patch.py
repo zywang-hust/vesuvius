@@ -68,80 +68,94 @@ from monai.networks.nets import SegResNetDS
 
 
 # ============================================================
-# Cardano 优化的 Sheetness 计算
+# Cardano 优化的 Sheetness 计算 (内存优化版)
 # ============================================================
 def _compute_eigenvalues_cardano(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz):
-    """使用 Cardano 公式计算 3x3 对称矩阵特征值（纯向量化，无循环）"""
-    # 矩阵不变量
-    I1 = Hxx + Hyy + Hzz  # trace
+    """Cardano 公式计算特征值 (float32 节省内存)"""
+    shape = Hxx.shape
+
+    # float32 节省一半内存
+    I1 = (Hxx + Hyy + Hzz).astype(np.float32)
     I2 = (Hxx * Hyy + Hyy * Hzz + Hxx * Hzz
-          - Hxy * Hxy - Hyz * Hyz - Hxz * Hxz)
+          - Hxy * Hxy - Hyz * Hyz - Hxz * Hxz).astype(np.float32)
     I3 = (Hxx * (Hyy * Hzz - Hyz * Hyz)
           - Hxy * (Hxy * Hzz - Hyz * Hxz)
-          + Hxz * (Hxy * Hyz - Hyy * Hxz))  # det
+          + Hxz * (Hxy * Hyz - Hyy * Hxz)).astype(np.float32)
 
-    # 转换为 depressed cubic: t³ + pt + q = 0
-    # λ = t + I1/3
     I1_3 = I1 / 3.0
     p = I2 - I1 * I1_3
-    q = 2.0 * I1_3 ** 3 - I1_3 * I2 + I3
+    del I2
+    q = 2.0 * I1_3 ** 3 - I1_3 * (I1 * I1_3 * 2 - p) + I3
+    del I3
 
-    # 对称矩阵保证三个实根，使用三角函数解法
-    eps = 1e-30
-    p = np.minimum(p, -eps)  # p <= 0 for real symmetric matrix
+    eps = np.float32(1e-20)
+    p = np.minimum(p, -eps)
 
     sqrt_neg_p_3 = np.sqrt(-p / 3.0)
-    cos_arg = q / (2.0 * sqrt_neg_p_3 ** 3 + eps)
-    cos_arg = np.clip(cos_arg, -1.0, 1.0)
+    del p
+    cos_arg = np.clip(q / (2.0 * sqrt_neg_p_3 ** 3 + eps), -1.0, 1.0)
+    del q
     theta = np.arccos(cos_arg) / 3.0
+    del cos_arg
 
     two_sqrt = 2.0 * sqrt_neg_p_3
-    lambda1 = two_sqrt * np.cos(theta) + I1_3
-    lambda2 = two_sqrt * np.cos(theta - 2.0 * np.pi / 3.0) + I1_3
-    lambda3 = two_sqrt * np.cos(theta - 4.0 * np.pi / 3.0) + I1_3
+    del sqrt_neg_p_3
 
-    # 按绝对值排序: |λ₁| ≤ |λ₂| ≤ |λ₃|
-    shape = Hxx.shape
-    lambdas = np.stack([lambda1.ravel(), lambda2.ravel(), lambda3.ravel()], axis=-1)  # (N, 3)
-    abs_lambdas = np.abs(lambdas)
-    sort_idx = np.argsort(abs_lambdas, axis=-1)
-    row_idx = np.arange(lambdas.shape[0])[:, None]
-    sorted_lambdas = lambdas[row_idx, sort_idx]
+    l1 = two_sqrt * np.cos(theta) + I1_3
+    l2 = two_sqrt * np.cos(theta - np.float32(2.0943951)) + I1_3  # 2π/3
+    l3 = two_sqrt * np.cos(theta - np.float32(4.1887902)) + I1_3  # 4π/3
+    del two_sqrt, theta, I1_3
 
-    return (sorted_lambdas[:, 0].reshape(shape),
-            sorted_lambdas[:, 1].reshape(shape),
-            sorted_lambdas[:, 2].reshape(shape))
+    # 按绝对值排序 (避免创建大数组)
+    abs1, abs2, abs3 = np.abs(l1), np.abs(l2), np.abs(l3)
+
+    lambda1 = np.where(abs1 <= abs2,
+                       np.where(abs1 <= abs3, l1, l3),
+                       np.where(abs2 <= abs3, l2, l3))
+    lambda3 = np.where(abs1 >= abs2,
+                       np.where(abs1 >= abs3, l1, l3),
+                       np.where(abs2 >= abs3, l2, l3))
+    lambda2 = l1 + l2 + l3 - lambda1 - lambda3
+
+    del l1, l2, l3, abs1, abs2, abs3
+    return lambda1, lambda2, lambda3
 
 
 def compute_sheetness_multiscale(volume, sigmas, alpha=0.5, gamma=0.5):
-    """多尺度 Sheetness (Cardano 优化)"""
-    sheetness = np.zeros_like(volume, dtype=np.float64)
+    """多尺度 Sheetness (内存优化)"""
+    sheetness = np.zeros_like(volume, dtype=np.float32)
 
     for sigma in sigmas:
-        # Hessian
-        smoothed = gaussian_filter(volume.astype(np.float64), sigma, mode='nearest')
+        # Hessian (float32)
+        smoothed = gaussian_filter(volume.astype(np.float32), sigma, mode='nearest')
         gx = np.gradient(smoothed, axis=2)
         gy = np.gradient(smoothed, axis=1)
         gz = np.gradient(smoothed, axis=0)
+        del smoothed
 
-        scale = sigma ** 2
+        scale = np.float32(sigma ** 2)
         Hxx = np.gradient(gx, axis=2) * scale
         Hxy = np.gradient(gx, axis=1) * scale
         Hxz = np.gradient(gx, axis=0) * scale
+        del gx
         Hyy = np.gradient(gy, axis=1) * scale
         Hyz = np.gradient(gy, axis=0) * scale
+        del gy
         Hzz = np.gradient(gz, axis=0) * scale
+        del gz
 
         # Cardano 特征值
         lambda1, lambda2, lambda3 = _compute_eigenvalues_cardano(
             Hxx, Hxy, Hxz, Hyy, Hyz, Hzz
         )
+        del Hxx, Hxy, Hxz, Hyy, Hyz, Hzz
 
         # Sheetness
-        eps = 1e-10
+        eps = np.float32(1e-10)
         abs_lambda3 = np.abs(lambda3) + eps
         Ra = np.abs(lambda2) / abs_lambda3
         Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
+        del abs_lambda3
         S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
 
         c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
@@ -150,9 +164,12 @@ def compute_sheetness_multiscale(volume, sigmas, alpha=0.5, gamma=0.5):
         sheet_sigma = (np.exp(-(Ra ** 2) / (2 * alpha ** 2)) *
                        (1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))) *
                        (1.0 - np.exp(-(S ** 2) / (2 * c ** 2))))
+        del Ra, Rc, S
         sheet_sigma[lambda3 > 0] = 0
+        del lambda1, lambda2, lambda3
 
-        sheetness = np.maximum(sheetness, sheet_sigma)
+        sheetness = np.maximum(sheetness, sheet_sigma.astype(np.float32))
+        del sheet_sigma
 
     return sheetness
 
