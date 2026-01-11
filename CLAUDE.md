@@ -407,6 +407,7 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 ### 实验历史 (按时间倒序)
 | Commit | 变更 | 备注 |
 |--------|------|------|
+| - | Medial Surface Recall Loss | **待测试** (train_patch.py) |
 | 5aab3f6 | Profiling + rotate90 | 启用性能监控 |
 | e9c0ffd | +RandRotate90d(xy), -RandRotated | 无插值损失 |
 | 611a0cc | -CoarseDropout | 消融实验 |

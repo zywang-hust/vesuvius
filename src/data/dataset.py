@@ -24,9 +24,11 @@ import monai.transforms as MT
 class VesuviusDataset(Dataset):
     """3D CT volume dataset"""
 
-    def __init__(self, image_paths: List[str], label_paths: List[str]):
+    def __init__(self, image_paths: List[str], label_paths: List[str],
+                 medial_surface_paths: Optional[List[str]] = None):
         self.image_paths = image_paths
         self.label_paths = label_paths
+        self.medial_surface_paths = medial_surface_paths
 
     def __len__(self) -> int:
         return len(self.image_paths)
@@ -39,6 +41,11 @@ class VesuviusDataset(Dataset):
         image_t = torch.from_numpy(image).half()
         label_t = torch.from_numpy(label).to(torch.uint8)
 
+        if self.medial_surface_paths is not None:
+            ms = np.load(self.medial_surface_paths[idx])
+            ms_t = torch.from_numpy(ms).to(torch.uint8)
+            return image_t, label_t, ms_t, frag_id
+
         return image_t, label_t, frag_id
 
 
@@ -47,7 +54,7 @@ def custom_collate(batch):
     return batch
 
 
-def split_sequential(data_dir: str, val_ratio: float = 0.2):
+def split_sequential(data_dir: str, val_ratio: float = 0.2, load_medial_surface: bool = False):
     """按顺序划分: 前 80% train, 后 20% val"""
     data_dir = Path(data_dir)
 
@@ -60,7 +67,8 @@ def split_sequential(data_dir: str, val_ratio: float = 0.2):
 
     df = pd.read_csv(csv_path)
 
-    all_images, all_labels = [], []
+    all_images, all_labels, all_ms = [], [], []
+    ms_dir = data_dir / "medial_surfaces"
     for _, row in df.iterrows():
         vol_id = row["id"]
         img_path = str(data_dir / "images" / f"{vol_id}.npy")
@@ -69,10 +77,15 @@ def split_sequential(data_dir: str, val_ratio: float = 0.2):
         if os.path.exists(img_path):
             all_images.append(img_path)
             all_labels.append(lbl_path)
+            if load_medial_surface:
+                all_ms.append(str(ms_dir / f"{vol_id}.npy"))
 
     train_size = int(len(all_images) * (1 - val_ratio))
 
     print(f"Sequential split: Train={train_size}, Val={len(all_images) - train_size}")
+    if load_medial_surface:
+        return (all_images[:train_size], all_labels[:train_size], all_ms[:train_size],
+                all_images[train_size:], all_labels[train_size:], all_ms[train_size:])
     return (all_images[:train_size], all_labels[:train_size],
             all_images[train_size:], all_labels[train_size:])
 
@@ -88,6 +101,7 @@ class VesuviusDataModule(pl.LightningDataModule):
         val_ratio: float = 0.2,
         profile_timing: bool = False,
         profile_sync_cuda: bool = True,
+        load_medial_surface: bool = False,
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -99,20 +113,22 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.profile_timing = profile_timing
         self.profile_sync_cuda = profile_sync_cuda
         self._last_aug_time = 0.0
+        self.load_medial_surface = load_medial_surface
 
     def _get_train_transforms(self):
-        """训练增强"""
+        """训练增强 (image, label, ms 同步变换)"""
+        keys = ["image", "label", "ms"]
         return MT.Compose([
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
-            MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
             # [关闭] RandRotate90d
-            # MT.RandRotate90d(keys=["image", "label"], prob=0.5, spatial_axes=(1, 2)),
+            # MT.RandRotate90d(keys=keys, prob=0.5, spatial_axes=(1, 2)),
             MT.RandRotated(
-                keys=["image", "label"],
+                keys=keys,
                 range_x=0.52, range_y=0.52, range_z=0.52,  # ±30° ≈ ±0.52 rad
                 prob=0.5,
-                mode=["bilinear", "nearest"],
+                mode=["bilinear", "nearest", "nearest"],
                 padding_mode="zeros",
             ),
             # [消融实验] 暂时关闭 CoarseDropout
@@ -122,14 +138,21 @@ class VesuviusDataModule(pl.LightningDataModule):
             # ),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-        ])
+        ], map_items=False, allow_missing_keys=True)
 
     def setup(self, stage=None):
-        train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
-            self.data_dir, val_ratio=self.val_ratio
-        )
-        self.train_dataset = VesuviusDataset(train_imgs, train_lbls)
-        self.val_dataset = VesuviusDataset(val_imgs, val_lbls)
+        if self.load_medial_surface:
+            train_imgs, train_lbls, train_ms, val_imgs, val_lbls, val_ms = split_sequential(
+                self.data_dir, val_ratio=self.val_ratio, load_medial_surface=True
+            )
+            self.train_dataset = VesuviusDataset(train_imgs, train_lbls, train_ms)
+            self.val_dataset = VesuviusDataset(val_imgs, val_lbls, val_ms)
+        else:
+            train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
+                self.data_dir, val_ratio=self.val_ratio
+            )
+            self.train_dataset = VesuviusDataset(train_imgs, train_lbls)
+            self.val_dataset = VesuviusDataset(val_imgs, val_lbls)
 
     def train_dataloader(self):
         return DataLoader(
@@ -154,21 +177,34 @@ class VesuviusDataModule(pl.LightningDataModule):
         device = self.trainer.strategy.root_device
         transforms = self.train_transforms if self.trainer.training else self.val_transforms
 
-        images = torch.stack([x for x, y, fid in batch]).to(device, non_blocking=True)
-        labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
-        frag_ids = [fid for x, y, fid in batch]
+        # 解析 batch (支持有/无 medial_surface)
+        has_ms = len(batch[0]) == 4
+        if has_ms:
+            images = torch.stack([x for x, y, ms, fid in batch]).to(device, non_blocking=True)
+            labels = torch.stack([y for x, y, ms, fid in batch]).to(device, non_blocking=True)
+            medial_surfaces = torch.stack([ms for x, y, ms, fid in batch]).to(device, non_blocking=True)
+            frag_ids = [fid for x, y, ms, fid in batch]
+        else:
+            images = torch.stack([x for x, y, fid in batch]).to(device, non_blocking=True)
+            labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
+            frag_ids = [fid for x, y, fid in batch]
 
         timing_aug = self.profile_timing and self.trainer.training
         if timing_aug and self.profile_sync_cuda and torch.cuda.is_available():
             torch.cuda.synchronize()
         t_aug_start = time.perf_counter() if timing_aug else None
 
-        x_list, y_list = [], []
+        x_list, y_list, ms_list = [], [], []
         for i in range(len(frag_ids)):
-            data = {"image": images[i], "label": labels[i]}
+            if has_ms:
+                data = {"image": images[i], "label": labels[i], "ms": medial_surfaces[i]}
+            else:
+                data = {"image": images[i], "label": labels[i]}
             data = transforms(data)
             x_list.append(data["image"])
             y_list.append(data["label"])
+            if has_ms:
+                ms_list.append(data.get("ms", medial_surfaces[i]))
 
         if timing_aug:
             if self.profile_sync_cuda and torch.cuda.is_available():
@@ -177,6 +213,8 @@ class VesuviusDataModule(pl.LightningDataModule):
         else:
             self._last_aug_time = 0.0
 
+        if has_ms:
+            return torch.stack(x_list), torch.stack(y_list).long(), torch.stack(ms_list), frag_ids
         return torch.stack(x_list), torch.stack(y_list).long(), frag_ids
 
 
