@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """
-Sheetness 后处理评估脚本 (对齐 inference_patch.py)
-
-使用 Cardano 优化的 sheetness 计算，单一参数配置
+Sheetness 后处理评估脚本 (使用原版 sheetness.py)
 """
 
 import sys
@@ -18,7 +16,7 @@ import numpy as np
 import pandas as pd
 import torch
 from scipy import ndimage
-from scipy.ndimage import generate_binary_structure, gaussian_filter
+from scipy.ndimage import generate_binary_structure
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -26,6 +24,7 @@ from topometrics import TopoScore, compute_voi_metrics
 from core.metrics import compute_surface_dice_fast, compute_dice
 from core.models import build_model
 from data.dataset import split_sequential
+from postprocess.sheetness import compute_sheetness_multiscale
 
 # ============================================================
 # 配置
@@ -48,7 +47,7 @@ RANDOM_SEED = 42
 NUM_WORKERS = 52
 EDT_THREADS = 4
 
-# Sheetness 参数 (对齐 inference_patch.py)
+# Sheetness 参数
 SHEETNESS_T_HIGH = 0.75
 SHEETNESS_T_LOW = 0.45
 SHEETNESS_THRESH = 0.2
@@ -57,100 +56,10 @@ SHEETNESS_ALPHA = 0.5
 SHEETNESS_GAMMA = 0.5
 
 
-# ============================================================
-# Cardano 优化的 Sheetness (对齐 inference_patch.py)
-# ============================================================
-def _compute_eigenvalues_cardano(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz):
-    """Cardano 公式计算特征值 (float32)"""
-    I1 = (Hxx + Hyy + Hzz).astype(np.float32)
-    I2 = (Hxx * Hyy + Hyy * Hzz + Hxx * Hzz
-          - Hxy * Hxy - Hyz * Hyz - Hxz * Hxz).astype(np.float32)
-    I3 = (Hxx * (Hyy * Hzz - Hyz * Hyz)
-          - Hxy * (Hxy * Hzz - Hyz * Hxz)
-          + Hxz * (Hxy * Hyz - Hyy * Hxz)).astype(np.float32)
-
-    I1_3 = I1 / 3.0
-    p = I2 - I1 * I1_3
-    del I2
-    q = 2.0 * I1_3 ** 3 - I1_3 * (I1 * I1_3 * 2 - p) + I3
-    del I3
-
-    eps = np.float32(1e-20)
-    p = np.minimum(p, -eps)
-    sqrt_neg_p_3 = np.sqrt(-p / 3.0)
-    del p
-    cos_arg = np.clip(q / (2.0 * sqrt_neg_p_3 ** 3 + eps), -1.0, 1.0)
-    del q
-    theta = np.arccos(cos_arg) / 3.0
-    del cos_arg
-
-    two_sqrt = 2.0 * sqrt_neg_p_3
-    del sqrt_neg_p_3
-
-    l1 = two_sqrt * np.cos(theta) + I1_3
-    l2 = two_sqrt * np.cos(theta - np.float32(2.0943951)) + I1_3
-    l3 = two_sqrt * np.cos(theta - np.float32(4.1887902)) + I1_3
-    del two_sqrt, theta, I1_3
-
-    abs1, abs2, abs3 = np.abs(l1), np.abs(l2), np.abs(l3)
-    lambda1 = np.where(abs1 <= abs2, np.where(abs1 <= abs3, l1, l3), np.where(abs2 <= abs3, l2, l3))
-    lambda3 = np.where(abs1 >= abs2, np.where(abs1 >= abs3, l1, l3), np.where(abs2 >= abs3, l2, l3))
-    lambda2 = l1 + l2 + l3 - lambda1 - lambda3
-    del l1, l2, l3, abs1, abs2, abs3
-    return lambda1, lambda2, lambda3
-
-
-def compute_sheetness_multiscale(volume, sigmas, alpha=0.5, gamma=0.5):
-    """多尺度 Sheetness (Cardano 优化)"""
-    sheetness = np.zeros_like(volume, dtype=np.float32)
-    for sigma in sigmas:
-        smoothed = gaussian_filter(volume.astype(np.float32), sigma, mode='nearest')
-        gx = np.gradient(smoothed, axis=2)
-        gy = np.gradient(smoothed, axis=1)
-        gz = np.gradient(smoothed, axis=0)
-        del smoothed
-
-        scale = np.float32(sigma ** 2)
-        Hxx = np.gradient(gx, axis=2) * scale
-        Hxy = np.gradient(gx, axis=1) * scale
-        Hxz = np.gradient(gx, axis=0) * scale
-        del gx
-        Hyy = np.gradient(gy, axis=1) * scale
-        Hyz = np.gradient(gy, axis=0) * scale
-        del gy
-        Hzz = np.gradient(gz, axis=0) * scale
-        del gz
-
-        lambda1, lambda2, lambda3 = _compute_eigenvalues_cardano(Hxx, Hxy, Hxz, Hyy, Hyz, Hzz)
-        del Hxx, Hxy, Hxz, Hyy, Hyz, Hzz
-
-        eps = np.float32(1e-10)
-        abs_lambda3 = np.abs(lambda3) + eps
-        Ra = np.abs(lambda2) / abs_lambda3
-        Rc = np.abs(2 * lambda3 - lambda2 - lambda1) / abs_lambda3
-        del abs_lambda3
-        S = np.sqrt(lambda1**2 + lambda2**2 + lambda3**2)
-
-        c = np.percentile(S[S > 0], 50) if np.any(S > 0) else 1.0
-        c = max(c, eps)
-
-        sheet_sigma = (np.exp(-(Ra ** 2) / (2 * alpha ** 2)) *
-                       (1.0 - np.exp(-(Rc ** 2) / (2 * gamma ** 2))) *
-                       (1.0 - np.exp(-(S ** 2) / (2 * c ** 2))))
-        del Ra, Rc, S
-        sheet_sigma[lambda3 > 0] = 0
-        del lambda1, lambda2, lambda3
-
-        sheetness = np.maximum(sheetness, sheet_sigma.astype(np.float32))
-        del sheet_sigma
-        gc.collect()
-    return sheetness
-
-
 def apply_sheetness_hysteresis(prob, t_high, t_low, sheet_thresh, sigmas, alpha, gamma):
-    """Sheetness引导的Hysteresis"""
+    """Sheetness引导的Hysteresis (使用原版 float64 sheetness)"""
     struct = generate_binary_structure(3, 3)
-    sheetness = compute_sheetness_multiscale(prob, sigmas, alpha, gamma)
+    sheetness = compute_sheetness_multiscale(prob, sigmas, alpha, gamma, bright_on_dark=True)
     sheetness_norm = sheetness / sheetness.max() if sheetness.max() > 0 else sheetness
     del sheetness
 
