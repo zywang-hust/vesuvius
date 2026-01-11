@@ -363,7 +363,8 @@ def main():
                            total=len(postprocess_tasks), desc="Postprocess"):
             predictions.append(f"{frag_id}.tif")
 
-    prob_cache_dir.rmdir()
+    import shutil
+    shutil.rmtree(prob_cache_dir, ignore_errors=True)
 
     # ========== 打包 ==========
     print("\n[Phase 3] Creating submission.zip...")
