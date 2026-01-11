@@ -778,6 +778,9 @@ MT.RandRotate90d(..., spatial_axes=(1, 2))  # xy 平面内旋转
 - **硬编码配置** - 不使用命令行参数，直接修改脚本内常量
 - **中文交流** - 所有解释和讨论使用中文
 
+### Git 操作
+- **Push 前启用网络加速** - 执行 `source /etc/network_turbo` 后再 `git push`
+
 ### 脚本编写约定
 ```python
 # 配置区放在文件开头，大写常量
