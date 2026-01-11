@@ -13,7 +13,8 @@ Patch-based 训练脚本 - nnUNet 风格 (多卡 DDP 支持)
 """
 
 import os
-os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import pickle
 from datetime import datetime
@@ -25,7 +26,11 @@ import torch
 import torch.nn as nn
 from torch.utils.data import IterableDataset, DataLoader
 import pytorch_lightning as pl
-from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
+from pytorch_lightning.callbacks import (
+    ModelCheckpoint,
+    LearningRateMonitor,
+    EarlyStopping,
+)
 from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
@@ -35,6 +40,7 @@ from monai.networks.nets import SegResNetDS
 import monai.transforms as MT
 
 import sys
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from losses.dice_focal import DiceFocalLoss
 
@@ -73,7 +79,6 @@ DS_WEIGHTS = [1.0, 0.5, 0.25]
 FOCAL_GAMMA = 2.0
 FOCAL_ALPHA = 0.75
 LABEL_SMOOTHING = 0.0
-LAMBDA_MSREC = 1.0  # Medial Surface Recall Loss 权重
 
 # 验证
 VAL_RATIO = 0.1
@@ -136,21 +141,22 @@ class PatchDataset(IterableDataset):
         self._cache = {}
         self._cache_enabled = False  # 默认关闭，太大了
 
-    def _load_volume(self, vol_id: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _load_volume(self, vol_id: str) -> Tuple[np.ndarray, np.ndarray]:
         """加载 volume，支持缓存"""
         if self._cache_enabled and vol_id in self._cache:
             return self._cache[vol_id]
 
         image = np.load(self.data_dir / "images" / f"{vol_id}.npy")
         label = np.load(self.data_dir / "labels" / f"{vol_id}.npy")
-        ms = np.load(self.data_dir / "medial_surfaces" / f"{vol_id}.npy")
 
         if self._cache_enabled:
-            self._cache[vol_id] = (image, label, ms)
+            self._cache[vol_id] = (image, label)
 
-        return image, label, ms
+        return image, label
 
-    def _get_patch_center(self, vol_id: str, force_fg: bool, rng: np.random.RandomState) -> Optional[np.ndarray]:
+    def _get_patch_center(
+        self, vol_id: str, force_fg: bool, rng: np.random.RandomState
+    ) -> Optional[np.ndarray]:
         """
         选择 patch 中心
 
@@ -166,13 +172,13 @@ class PatchDataset(IterableDataset):
 
         if force_fg:
             # 从前景采样
-            coords = locs.get('foreground', np.array([]))
+            coords = locs.get("foreground", np.array([]))
             if len(coords) > 0:
                 idx = rng.randint(len(coords))
                 return coords[idx]
 
         # 从已标注区域采样 (避开 ignore)
-        coords = locs.get('annotated', np.array([]))
+        coords = locs.get("annotated", np.array([]))
         if len(coords) > 0:
             idx = rng.randint(len(coords))
             return coords[idx]
@@ -183,22 +189,21 @@ class PatchDataset(IterableDataset):
         self,
         image: np.ndarray,
         label: np.ndarray,
-        ms: np.ndarray,
         center: Optional[np.ndarray],
-        rng: np.random.RandomState
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        rng: np.random.RandomState,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         裁剪 patch
 
         Args:
             image: (1, D, H, W)
             label: (1, D, H, W)
-            ms: (1, D, H, W) medial surface
             center: 中心坐标 (D, H, W) 或 None
 
         Returns:
-            patch_image, patch_label, patch_ms: (1, pD, pH, pW)
+            patch_image, patch_label: (1, pD, pH, pW)
         """
+
         # image/label shape: (1, D, H, W)
         vol_shape = np.array(image.shape[1:])  # (D, H, W)
 
@@ -217,10 +222,12 @@ class PatchDataset(IterableDataset):
                     bbox_lbs[d] = vol_shape[d] - self.patch_size[d]
         else:
             # 随机裁剪
-            bbox_lbs = np.array([
-                rng.randint(0, max(1, vol_shape[d] - self.patch_size[d] + 1))
-                for d in range(3)
-            ])
+            bbox_lbs = np.array(
+                [
+                    rng.randint(0, max(1, vol_shape[d] - self.patch_size[d] + 1))
+                    for d in range(3)
+                ]
+            )
             bbox_ubs = bbox_lbs + self.patch_size
 
         # 裁剪
@@ -230,9 +237,8 @@ class PatchDataset(IterableDataset):
 
         patch_image = image[:, d0:d1, h0:h1, w0:w1].copy()
         patch_label = label[:, d0:d1, h0:h1, w0:w1].copy()
-        patch_ms = ms[:, d0:d1, h0:h1, w0:w1].copy()
 
-        return patch_image, patch_label, patch_ms
+        return patch_image, patch_label
 
     def __iter__(self):
         """生成器：每次迭代返回一个 batch"""
@@ -243,7 +249,10 @@ class PatchDataset(IterableDataset):
         else:
             # 训练: 每个 rank 用不同的随机种子 (基于时间和 rank)
             import time
-            rng = np.random.RandomState(int(time.time() * 1000) % (2**31) + self.rank * 10000)
+
+            rng = np.random.RandomState(
+                int(time.time() * 1000) % (2**31) + self.rank * 10000
+            )
 
         num_iterations = (self.num_patches + self.batch_size - 1) // self.batch_size
 
@@ -253,7 +262,6 @@ class PatchDataset(IterableDataset):
 
             batch_images = []
             batch_labels = []
-            batch_ms = []
 
             for idx, vol_id in enumerate(selected_ids):
                 # 决定是否强制前景 (后 33% 强制)
@@ -263,19 +271,17 @@ class PatchDataset(IterableDataset):
                 center = self._get_patch_center(vol_id, force_fg, rng)
 
                 # 加载并裁剪
-                image, label, ms = self._load_volume(vol_id)
-                patch_img, patch_lbl, patch_ms = self._crop_patch(image, label, ms, center, rng)
+                image, label = self._load_volume(vol_id)
+                patch_img, patch_lbl = self._crop_patch(image, label, center, rng)
 
                 batch_images.append(patch_img)
                 batch_labels.append(patch_lbl)
-                batch_ms.append(patch_ms)
 
             # Stack batch
             images = np.stack(batch_images)  # (B, 1, D, H, W)
             labels = np.stack(batch_labels)  # (B, 1, D, H, W)
-            medial_surfaces = np.stack(batch_ms)  # (B, 1, D, H, W)
 
-            yield images, labels, medial_surfaces
+            yield images, labels
 
     def __len__(self):
         return (self.num_patches + self.batch_size - 1) // self.batch_size
@@ -283,22 +289,33 @@ class PatchDataset(IterableDataset):
 
 def get_train_transforms():
     """训练增强 (与现有配置一致 + GaussianBlur + Gamma)"""
-    keys = ["image", "label", "ms"]
-    return MT.Compose([
-        MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
-        MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
-        MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
-        MT.RandRotated(
-            keys=keys,
-            range_x=0.52, range_y=0.52, range_z=0.52,
-            prob=0.5, keep_size=True,
-            mode=["bilinear", "nearest", "nearest"],
-        ),
-        MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
-        MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
-        MT.RandGaussianSmoothd(keys=["image"], prob=0.2, sigma_x=(0.5, 1.0), sigma_y=(0.5, 1.0), sigma_z=(0.5, 1.0)),
-        MT.RandAdjustContrastd(keys=["image"], prob=0.2, gamma=(0.8, 1.2)),
-    ])
+    keys = ["image", "label"]
+    return MT.Compose(
+        [
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
+            MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
+            MT.RandRotated(
+                keys=keys,
+                range_x=0.52,
+                range_y=0.52,
+                range_z=0.52,
+                prob=0.5,
+                keep_size=True,
+                mode=["bilinear", "nearest"],
+            ),
+            MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
+            MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
+            MT.RandGaussianSmoothd(
+                keys=["image"],
+                prob=0.2,
+                sigma_x=(0.5, 1.0),
+                sigma_y=(0.5, 1.0),
+                sigma_z=(0.5, 1.0),
+            ),
+            MT.RandAdjustContrastd(keys=["image"], prob=0.2, gamma=(0.8, 1.2)),
+        ]
+    )
 
 
 class PatchDataModule(pl.LightningDataModule):
@@ -351,7 +368,7 @@ class PatchDataModule(pl.LightningDataModule):
                 "Run preprocess_fullres.py first!"
             )
 
-        with open(class_loc_path, 'rb') as f:
+        with open(class_loc_path, "rb") as f:
             self.class_locations = pickle.load(f)
 
         # 获取所有 vol_ids
@@ -366,8 +383,11 @@ class PatchDataModule(pl.LightningDataModule):
         print(f"Val volumes:   {len(self.val_vol_ids)}")
 
         # 打印 shape 分布
-        shapes = [self.class_locations[vid].get('shape', (0,0,0)) for vid in all_vol_ids]
+        shapes = [
+            self.class_locations[vid].get("shape", (0, 0, 0)) for vid in all_vol_ids
+        ]
         from collections import Counter
+
         shape_counter = Counter(shapes)
         print("Volume shape distribution:")
         for shape, count in shape_counter.most_common():
@@ -381,7 +401,8 @@ class PatchDataModule(pl.LightningDataModule):
             class_locations=self.class_locations,
             patch_size=self.patch_size,
             oversample_foreground_percent=OVERSAMPLE_FOREGROUND_PERCENT,
-            num_patches=self.num_patches_per_epoch * self.batch_size,  # 每 epoch 的 patch 总数
+            num_patches=self.num_patches_per_epoch
+            * self.batch_size,  # 每 epoch 的 patch 总数
             batch_size=self.batch_size,
             is_train=True,
             seed=None,  # 训练不固定种子
@@ -419,35 +440,34 @@ class PatchDataModule(pl.LightningDataModule):
 
     def on_after_batch_transfer(self, batch, dataloader_idx):
         """GPU 上的数据增强"""
-        images, labels, medial_surfaces = batch
+        images, labels = batch
         device = self.trainer.strategy.root_device
 
         # 处理 numpy/tensor 兼容 (num_workers>0 时 DataLoader 自动转 Tensor)
         if isinstance(images, np.ndarray):
             images = torch.from_numpy(images).float().to(device)
             labels = torch.from_numpy(labels).to(device)
-            medial_surfaces = torch.from_numpy(medial_surfaces).to(device)
         else:
             images = images.float().to(device)
             labels = labels.to(device)
-            medial_surfaces = medial_surfaces.to(device)
 
         if self.trainer.training:
             # 逐样本增强 - 直接在原 tensor 上操作避免显存翻倍
             for i in range(images.shape[0]):
-                data = {"image": images[i], "label": labels[i], "ms": medial_surfaces[i]}
+                data = {"image": images[i], "label": labels[i]}
                 data = self.train_transforms(data)
                 images[i] = data["image"]
                 labels[i] = data["label"]
-                medial_surfaces[i] = data["ms"]
 
-        return images, labels.long(), medial_surfaces.float()
+        return images, labels.long()
 
 
 class VesuviusPatchModule(pl.LightningModule):
     """Lightning Module for Patch-based Training - SegResNetDS"""
 
-    def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS):
+    def __init__(
+        self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS
+    ):
         super().__init__()
         self.save_hyperparameters()
 
@@ -464,7 +484,6 @@ class VesuviusPatchModule(pl.LightningModule):
             gamma=FOCAL_GAMMA,
             alpha=FOCAL_ALPHA,
             label_smoothing=LABEL_SMOOTHING,
-            lambda_msrec=LAMBDA_MSREC,
         )
         self.ds_weights = DS_WEIGHTS
 
@@ -472,7 +491,7 @@ class VesuviusPatchModule(pl.LightningModule):
         return self.model(x)
 
     def training_step(self, batch, batch_idx):
-        images, labels, medial_surfaces = batch
+        images, labels = batch
         batch_size = images.shape[0]
 
         outputs = self(images)
@@ -482,89 +501,125 @@ class VesuviusPatchModule(pl.LightningModule):
             total_loss = 0.0
             total_dice = 0.0
             total_focal = 0.0
-            total_msrec = 0.0
             for i, logits in enumerate(outputs):
                 if i > 0:
-                    scale = 2 ** i
+                    scale = 2**i
                     labels_scaled = torch.nn.functional.interpolate(
-                        labels.float(),
-                        scale_factor=1/scale,
-                        mode='nearest'
+                        labels.float(), scale_factor=1 / scale, mode="nearest"
                     ).long()
-                    ms_scaled = torch.nn.functional.interpolate(
-                        medial_surfaces.float(),
-                        scale_factor=1/scale,
-                        mode='nearest'
-                    )
                 else:
                     labels_scaled = labels
-                    ms_scaled = medial_surfaces
 
-                loss_dict = self.loss_fn(logits, labels_scaled, medial_surface=ms_scaled, return_dict=True)
+                loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
                 total_loss += self.ds_weights[i] * loss_dict["loss"]
                 total_dice += self.ds_weights[i] * loss_dict["dice"]
                 total_focal += self.ds_weights[i] * loss_dict["focal"]
-                total_msrec += self.ds_weights[i] * loss_dict["msrec"]
 
-            weight_sum = sum(self.ds_weights[:len(outputs)])
+            weight_sum = sum(self.ds_weights[: len(outputs)])
             loss_val = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
-            msrec_val = total_msrec / weight_sum
         else:
-            loss_dict = self.loss_fn(outputs, labels, medial_surface=medial_surfaces, return_dict=True)
+            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
-            msrec_val = loss_dict["msrec"]
 
-        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
-        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("train/msrec_loss", msrec_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log(
+            "train/loss",
+            loss_val,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=False,
+            batch_size=batch_size,
+        )
+        self.log(
+            "train/dice_loss",
+            dice_val,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "train/focal_loss",
+            focal_val,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
 
         return loss_val
 
     def validation_step(self, batch, batch_idx):
-        images, labels, medial_surfaces = batch
+        images, labels = batch
         batch_size = images.shape[0]
 
         logits = self(images)
         if isinstance(logits, list):
             logits = logits[0]
 
-        loss_dict = self.loss_fn(logits, labels, medial_surface=medial_surfaces, return_dict=True)
+        loss_dict = self.loss_fn(logits, labels, return_dict=True)
         loss_val = loss_dict["loss"]
 
         preds = torch.softmax(logits, dim=1)[:, 1:2]
-        mask = (labels != IGNORE_LABEL)
+        mask = labels != IGNORE_LABEL
 
         preds_bin = (preds > 0.5).float()
         labels_bin = (labels == 1).float()
 
-        intersection = ((preds_bin * labels_bin * mask.float()).sum())
+        intersection = (preds_bin * labels_bin * mask.float()).sum()
         union = ((preds_bin + labels_bin) * mask.float()).sum()
         dice = (2.0 * intersection + 1e-6) / (union + 1e-6)
 
-        self.log("val/loss", loss_val, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/dice_score", dice, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log(
+            "val/loss",
+            loss_val,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "val/dice_score",
+            dice,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
 
         return {"val_loss": loss_val, "val_dice": dice}
 
     def configure_optimizers(self):
-        optimizer = AdamW(self.parameters(), lr=self.hparams.lr, weight_decay=self.hparams.weight_decay)
+        optimizer = AdamW(
+            self.parameters(),
+            lr=self.hparams.lr,
+            weight_decay=self.hparams.weight_decay,
+        )
 
         warmup_scheduler = LambdaLR(
             optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
         )
         cosine_scheduler = CosineAnnealingLR(
-            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=1e-7
+            optimizer,
+            T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS),
+            eta_min=1e-7,
         )
         scheduler = SequentialLR(
-            optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[WARMUP_EPOCHS]
+            optimizer,
+            schedulers=[warmup_scheduler, cosine_scheduler],
+            milestones=[WARMUP_EPOCHS],
         )
 
-        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"},
+        }
 
 
 def main():
@@ -593,7 +648,9 @@ def main():
     )
     dm.setup()
 
-    model = VesuviusPatchModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS)
+    model = VesuviusPatchModule(
+        lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS
+    )
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
     run_name = (
@@ -646,8 +703,7 @@ def main():
         "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES,
         "lr": LEARNING_RATE,
         "precision": PRECISION,
-        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}) + MSRecall(λ={LAMBDA_MSREC})",
-        "lambda_msrec": LAMBDA_MSREC,
+        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})",
         "iterations_per_epoch": ITERATIONS_PER_EPOCH,
         "oversample_foreground": OVERSAMPLE_FOREGROUND_PERCENT,
         "num_devices": NUM_DEVICES,
@@ -682,13 +738,13 @@ def main():
         benchmark=True,
     )
 
-    torch.set_float32_matmul_precision('medium')
+    torch.set_float32_matmul_precision("medium")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print(f"Patch-based Training - SegResNetDS (DDP)")
-    print("="*60)
+    print("=" * 60)
     print(f"Patch Size:       {PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
     print(f"Accumulate:       {ACCUMULATE_GRAD_BATCHES}")
@@ -696,14 +752,14 @@ def main():
     print(f"Effective Batch:  {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
     print(f"Patches/Epoch:    {ITERATIONS_PER_EPOCH * BATCH_SIZE} (per GPU)")
     print(f"Oversample FG:    {OVERSAMPLE_FOREGROUND_PERCENT * 100:.0f}%")
-    print("-"*60)
+    print("-" * 60)
     print(f"Val Patches:      {VAL_PATCHES} (fixed seed={VAL_SEED})")
     print(f"Val Batch:        {VAL_BATCH_SIZE}")
-    print("-"*60)
+    print("-" * 60)
     print(f"Model:            SegResNetDS (filters={INIT_FILTERS}, depth={DS_DEPTH})")
-    print(f"Loss:             DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}) + MSRecall(λ={LAMBDA_MSREC})")
+    print(f"Loss:             DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
     print(f"Data:             {data_dir}")
-    print("="*60 + "\n")
+    print("=" * 60 + "\n")
 
     trainer.fit(model, dm)
 

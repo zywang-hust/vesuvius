@@ -2,15 +2,16 @@
 """
 本地训练脚本 - Vesuvius Challenge Surface Detection
 
-- Model: SegResNetDS_DCN (Deep Supervision + Deformable Conv at Decoder L0)
+- Model: SegResNetDS (Deep Supervision)
 - Loss: DiceFocalLoss (Dice + Focal)
 - Input: 160³
 - Data: ../data/npy_160
 """
 
 import os
+
 # 显存优化 - 必须在 import torch 之前设置
-os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 from datetime import datetime
 import json
@@ -19,7 +20,11 @@ import time
 import torch
 import torch.nn as nn
 import pytorch_lightning as pl
-from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
+from pytorch_lightning.callbacks import (
+    ModelCheckpoint,
+    LearningRateMonitor,
+    EarlyStopping,
+)
 from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
@@ -28,6 +33,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 from pathlib import Path
 
 import sys
+
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
 from core.models import build_model
 from losses.dice_focal import DiceFocalLoss
@@ -35,7 +41,7 @@ from data.dataset import VesuviusDataModule
 
 
 # ==================== 硬编码配置 ====================
-MODEL_NAME = "segresnetds_dcn"  # DCN 版本 (D3D 实现)
+MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 160  # 160³ 输入
 MAX_EPOCHS = 12
 LEARNING_RATE = 5e-4  # 8卡大batch适当降低
@@ -68,7 +74,9 @@ RESUME_CKPT = None  # 从头训练
 
 # 本地数据目录
 SCRIPT_DIR = Path(__file__).parent
-DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest")  # 160³ nearest 数据
+DATA_DIR = str(
+    SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest"
+)  # 160³ nearest 数据
 NUM_WORKERS = 2
 
 # 单机 8 卡
@@ -93,7 +101,9 @@ PROFILE_SYNC_CUDA = True
 class VesuviusModule(pl.LightningModule):
     """Lightning Module - SegResNetDS with DiceFocalLoss"""
 
-    def __init__(self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS):
+    def __init__(
+        self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS
+    ):
         super().__init__()
         self.save_hyperparameters()
 
@@ -129,16 +139,22 @@ class VesuviusModule(pl.LightningModule):
             for i, logits in enumerate(outputs):
                 # 下采样labels到对应尺度
                 if i > 0:
-                    scale = 2 ** i
-                    labels_scaled = torch.nn.functional.interpolate(
-                        labels.float().unsqueeze(1) if labels.dim() == 4 else labels.float(),
-                        scale_factor=1/scale,
-                        mode='nearest'
-                    ).long().squeeze(1) if labels.dim() == 4 else torch.nn.functional.interpolate(
-                        labels.float(),
-                        scale_factor=1/scale,
-                        mode='nearest'
-                    ).long()
+                    scale = 2**i
+                    labels_scaled = (
+                        torch.nn.functional.interpolate(
+                            labels.float().unsqueeze(1)
+                            if labels.dim() == 4
+                            else labels.float(),
+                            scale_factor=1 / scale,
+                            mode="nearest",
+                        )
+                        .long()
+                        .squeeze(1)
+                        if labels.dim() == 4
+                        else torch.nn.functional.interpolate(
+                            labels.float(), scale_factor=1 / scale, mode="nearest"
+                        ).long()
+                    )
                 else:
                     labels_scaled = labels
 
@@ -148,7 +164,7 @@ class VesuviusModule(pl.LightningModule):
                 total_focal += self.ds_weights[i] * loss_dict["focal"]
 
             # 归一化
-            weight_sum = sum(self.ds_weights[:len(outputs)])
+            weight_sum = sum(self.ds_weights[: len(outputs)])
             loss_val = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
@@ -158,9 +174,31 @@ class VesuviusModule(pl.LightningModule):
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
 
-        self.log("train/loss", loss_val, on_step=True, on_epoch=True, prog_bar=True, sync_dist=False, batch_size=batch_size)
-        self.log("train/dice_loss", dice_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
-        self.log("train/focal_loss", focal_val, on_step=False, on_epoch=True, sync_dist=True, batch_size=batch_size)
+        self.log(
+            "train/loss",
+            loss_val,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=False,
+            batch_size=batch_size,
+        )
+        self.log(
+            "train/dice_loss",
+            dice_val,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "train/focal_loss",
+            focal_val,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
 
         return loss_val
 
@@ -177,34 +215,61 @@ class VesuviusModule(pl.LightningModule):
         loss_val = loss_dict["loss"]
 
         preds = torch.softmax(logits, dim=1)[:, 1:2]
-        mask = (labels != 2)
+        mask = labels != 2
 
         preds_bin = (preds > 0.5).float()
         labels_bin = (labels == 1).float()
 
-        intersection = ((preds_bin * labels_bin * mask.float()).sum())
+        intersection = (preds_bin * labels_bin * mask.float()).sum()
         union = ((preds_bin + labels_bin) * mask.float()).sum()
         dice = (2.0 * intersection + 1e-6) / (union + 1e-6)
 
-        self.log("val/loss", loss_val, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
-        self.log("val/dice_score", dice, on_step=False, on_epoch=True, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log(
+            "val/loss",
+            loss_val,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
+        self.log(
+            "val/dice_score",
+            dice,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            sync_dist=True,
+            batch_size=batch_size,
+        )
 
         return {"val_loss": loss_val, "val_dice": dice}
 
     def configure_optimizers(self):
-        optimizer = AdamW(self.parameters(), lr=self.hparams.lr, weight_decay=self.hparams.weight_decay)
+        optimizer = AdamW(
+            self.parameters(),
+            lr=self.hparams.lr,
+            weight_decay=self.hparams.weight_decay,
+        )
 
         warmup_scheduler = LambdaLR(
             optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
         )
         cosine_scheduler = CosineAnnealingLR(
-            optimizer, T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS), eta_min=5e-6
+            optimizer,
+            T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS),
+            eta_min=5e-6,
         )
         scheduler = SequentialLR(
-            optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[WARMUP_EPOCHS]
+            optimizer,
+            schedulers=[warmup_scheduler, cosine_scheduler],
+            milestones=[WARMUP_EPOCHS],
         )
 
-        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"},
+        }
 
 
 # ==================== Profiling ====================
@@ -245,7 +310,10 @@ class StepProfiler(pl.Callback):
         if not self.enabled:
             return
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        path = self.out_dir / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
+        path = (
+            self.out_dir
+            / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
+        )
         self._fh = open(path, "w", encoding="utf-8")
         self._last_batch_end = time.perf_counter()
 
@@ -291,13 +359,33 @@ class StepProfiler(pl.Callback):
         in_warmup = self._seen <= self.warmup_steps
         if (not in_warmup) and (self._profiled < self.max_steps):
             batch_time = end - self._batch_start if self._batch_start else None
-            fwd_time = (self._forward_end - self._batch_start) if (self._forward_end and self._batch_start) else None
-            bwd_time = (self._backward_end - self._forward_end) if (self._backward_end and self._forward_end) else None
-            opt_time = (self._opt_end - self._opt_start) if (self._opt_end and self._opt_start) else None
+            fwd_time = (
+                (self._forward_end - self._batch_start)
+                if (self._forward_end and self._batch_start)
+                else None
+            )
+            bwd_time = (
+                (self._backward_end - self._forward_end)
+                if (self._backward_end and self._forward_end)
+                else None
+            )
+            opt_time = (
+                (self._opt_end - self._opt_start)
+                if (self._opt_end and self._opt_start)
+                else None
+            )
             did_opt = opt_time is not None
 
-            mem_alloc = torch.cuda.memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else None
-            mem_reserved = torch.cuda.memory_reserved() / (1024 ** 2) if torch.cuda.is_available() else None
+            mem_alloc = (
+                torch.cuda.memory_allocated() / (1024**2)
+                if torch.cuda.is_available()
+                else None
+            )
+            mem_reserved = (
+                torch.cuda.memory_reserved() / (1024**2)
+                if torch.cuda.is_available()
+                else None
+            )
 
             aug_time = None
             if trainer.datamodule is not None:
@@ -330,7 +418,9 @@ class StepProfiler(pl.Callback):
             self._profiled += 1
             if self.log_every > 0 and self._profiled % self.log_every == 0:
                 avg = self._profiled / max(1e-6, (end - self._start_time))
-                print(f"[profile] steps={self._profiled}/{self.max_steps}, avg_steps_per_s={avg:.2f}")
+                print(
+                    f"[profile] steps={self._profiled}/{self.max_steps}, avg_steps_per_s={avg:.2f}"
+                )
 
         if self._seen == self.warmup_steps:
             self._start_time = end
@@ -354,7 +444,9 @@ def main():
 
     if not Path(DATA_DIR).exists():
         print(f"Data directory not found: {DATA_DIR}")
-        print(f"Run preprocessing first: python -m data.preprocess --size {MODEL_INPUT_SIZE}")
+        print(
+            f"Run preprocessing first: python -m data.preprocess --size {MODEL_INPUT_SIZE}"
+        )
         return
 
     dm = VesuviusDataModule(
@@ -367,7 +459,9 @@ def main():
     )
     dm.setup()
 
-    model = VesuviusModule(lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS)
+    model = VesuviusModule(
+        lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS
+    )
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
     run_name = (
@@ -440,8 +534,10 @@ def main():
         accelerator="gpu",
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
-        strategy="auto" if NUM_DEVICES == 1 else DDPStrategy(
-            find_unused_parameters=True,  # D3D DCN 需要
+        strategy="auto"
+        if NUM_DEVICES == 1
+        else DDPStrategy(
+            find_unused_parameters=True,
             static_graph=False,  # 禁用 static_graph 以兼容自定义 autograd
             gradient_as_bucket_view=True,
         ),
@@ -456,13 +552,13 @@ def main():
         benchmark=True,
     )
 
-    torch.set_float32_matmul_precision('medium')
+    torch.set_float32_matmul_precision("medium")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print(f"Local Training - SegResNetDS {MODEL_INPUT_SIZE}³")
-    print("="*60)
+    print("=" * 60)
     print(f"Model:       {MODEL_NAME}")
     print(f"Filters:     {INIT_FILTERS}")
     print(f"DS Depth:    {DS_DEPTH}")
@@ -471,9 +567,11 @@ def main():
     print(f"Accumulate:  {ACCUMULATE_GRAD_BATCHES}")
     print(f"Devices:     {NUM_DEVICES} (nodes={NUM_NODES})")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
-    print(f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})")
+    print(
+        f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})"
+    )
     print(f"Data:        {DATA_DIR}")
-    print("="*60 + "\n")
+    print("=" * 60 + "\n")
 
     print(f"Train: {len(dm.train_dataset)}, Val: {len(dm.val_dataset)}")
 
