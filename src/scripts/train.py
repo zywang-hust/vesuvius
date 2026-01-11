@@ -37,17 +37,17 @@ from data.dataset import VesuviusDataModule
 # ==================== 硬编码配置 ====================
 MODEL_NAME = "segresnetds_dcn"  # DCN 版本 (D3D 实现)
 MODEL_INPUT_SIZE = 160  # 160³ 输入
-MAX_EPOCHS = 200
+MAX_EPOCHS = 400
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 10  # 200 epoch 对应缩小
-ACCUMULATE_GRAD_BATCHES = 12
-BATCH_SIZE = 3
+WARMUP_EPOCHS = 20  # 400 epoch 对应
+ACCUMULATE_GRAD_BATCHES = 1
+BATCH_SIZE = 8
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 20  # 200 epoch 对应缩小
+EARLY_STOP_PATIENCE = 40  # 400 epoch 对应
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
@@ -71,8 +71,8 @@ SCRIPT_DIR = Path(__file__).parent
 DATA_DIR = str(SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest")  # 160³ nearest 数据
 NUM_WORKERS = 2
 
-# 单机 1 卡
-NUM_DEVICES = 1
+# 单机 8 卡
+NUM_DEVICES = 8
 NUM_NODES = 1
 
 # WandB
@@ -441,8 +441,8 @@ def main():
         devices=NUM_DEVICES,
         num_nodes=NUM_NODES,
         strategy="auto" if NUM_DEVICES == 1 else DDPStrategy(
-            find_unused_parameters=False,
-            static_graph=True,
+            find_unused_parameters=True,  # D3D DCN 需要
+            static_graph=False,  # 禁用 static_graph 以兼容自定义 autograd
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
