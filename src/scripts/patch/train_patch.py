@@ -56,11 +56,11 @@ OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
-ITERATIONS_PER_EPOCH = 250  # 每 epoch 的迭代次数 (每个 GPU)
-NUM_EPOCHS = 200
-BATCH_SIZE = 4
-ACCUMULATE_GRAD_BATCHES = 8  # effective batch = 4 * 8 = 32
-LEARNING_RATE = 5e-4
+ITERATIONS_PER_EPOCH = 50  # 每 epoch 的迭代次数 (每个 GPU)
+NUM_EPOCHS = 400
+BATCH_SIZE = 12
+ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 12 * 1 * 8 = 96
+LEARNING_RATE = 2e-3  # 保守缩放: 1e-3 * 2
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
@@ -90,7 +90,7 @@ VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 NUM_WORKERS = 2  # DDP 环境下减少
 
 # 多卡配置 (设为 1 则退化到单卡)
-NUM_DEVICES = 1
+NUM_DEVICES = 8
 NUM_NODES = 1
 
 # WandB
@@ -288,10 +288,11 @@ class PatchDataset(IterableDataset):
 
 
 def get_train_transforms():
-    """训练增强 (与现有配置一致 + GaussianBlur + Gamma)"""
+    """训练增强 (参考高分方案优化)"""
     keys = ["image", "label"]
     return MT.Compose(
         [
+            # 几何变换
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
@@ -304,7 +305,8 @@ def get_train_transforms():
                 keep_size=True,
                 mode=["bilinear", "nearest"],
             ),
-            MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
+            # 强度变换
+            MT.RandShiftIntensityd(keys=["image"], offsets=0.15, prob=0.5),  # 增大到0.15
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
             MT.RandGaussianSmoothd(
                 keys=["image"],
@@ -314,6 +316,14 @@ def get_train_transforms():
                 sigma_z=(0.5, 1.0),
             ),
             MT.RandAdjustContrastd(keys=["image"], prob=0.2, gamma=(0.8, 1.2)),
+            # 小块随机遮挡 (参考高分方案: 6块×(2-8)³)
+            MT.RandCoarseDropoutd(
+                keys=["image"],
+                holes=6,
+                spatial_size=(8, 8, 8),  # 固定8³小块
+                fill_value=0.0,
+                prob=0.5,
+            ),
         ]
     )
 
