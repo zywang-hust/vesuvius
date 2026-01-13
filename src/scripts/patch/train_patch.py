@@ -60,7 +60,7 @@ ITERATIONS_PER_EPOCH = 50  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
 BATCH_SIZE = 4
 ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 4 * 1 * 8 = 32
-LEARNING_RATE = 2e-3  # 保守缩放: 1e-3 * 2
+LEARNING_RATE = 5e-4  # 256³ 训练，降低学习率
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
