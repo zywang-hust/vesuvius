@@ -32,7 +32,7 @@ from monai.networks.nets import SegResNetDS
 
 
 # ==================== 配置 ====================
-CHECKPOINT = ""  # 填入 192 patch 模型路径
+CHECKPOINT = "epoch_180_dice_0.5895.ckpt"
 
 DATA_DIR = Path(__file__).parent / "../../../data/npy_fullres"
 OUTPUT_DIR = Path(__file__).parent / "../../../outputs/postprocess_compare"
@@ -46,8 +46,8 @@ BATCH_SIZE = 4
 # 样本选择: 全部数据后 10%
 TEST_RATIO = 0.10
 
-# 并行配置
-NUM_WORKERS = 8
+# 并行配置 (对齐 eval_sheetness.py)
+NUM_WORKERS = 52
 EDT_THREADS = 4
 
 # 后处理参数
@@ -251,25 +251,20 @@ def compute_metrics(pred_bin: np.ndarray, label: np.ndarray, vol_id: str, config
     return results
 
 
-def compute_metrics_worker(args):
-    """并行 worker: 对一个样本计算三种后处理的指标"""
-    vol_id, prob, label = args
+def compute_single_config_worker(args):
+    """并行 worker: 对一个 (样本, 配置) 组合计算指标"""
+    vol_id, prob, label, config_name = args
 
-    results = []
+    if config_name == "A_simple":
+        pred = postprocess_simple(prob)
+    elif config_name == "B_hysteresis":
+        pred = postprocess_hysteresis(prob)
+    elif config_name == "C_meijering":
+        pred = postprocess_meijering(prob)
+    else:
+        raise ValueError(f"Unknown config: {config_name}")
 
-    # A: 简单阈值
-    pred_a = postprocess_simple(prob)
-    results.append(compute_metrics(pred_a, label, vol_id, "A_simple"))
-
-    # B: Hysteresis
-    pred_b = postprocess_hysteresis(prob)
-    results.append(compute_metrics(pred_b, label, vol_id, "B_hysteresis"))
-
-    # C: Meijering
-    pred_c = postprocess_meijering(prob)
-    results.append(compute_metrics(pred_c, label, vol_id, "C_meijering"))
-
-    return results
+    return compute_metrics(pred, label, vol_id, config_name)
 
 
 def get_test_samples(data_dir: Path, test_ratio: float = 0.1):
@@ -376,17 +371,24 @@ def main():
 
     # Phase 2: 并行评估
     print(f"\n{'='*70}")
-    print("Phase 2: 并行评估 (3 configs × {} samples)".format(len(sample_data)))
+    print("Phase 2: 并行评估 (3 configs × {} samples = {} tasks)".format(
+        len(sample_data), len(sample_data) * 3))
+    print(f"Parallel: {NUM_WORKERS} workers × {EDT_THREADS} EDT threads")
     print(f"{'='*70}")
+
+    # 拆分任务: 每个 (样本, 配置) 组合是一个独立任务
+    tasks = []
+    for vol_id, prob, label in sample_data:
+        for config_name in ["A_simple", "B_hysteresis", "C_meijering"]:
+            tasks.append((vol_id, prob, label, config_name))
 
     all_results = []
     ctx = get_context('fork')
     with ProcessPoolExecutor(max_workers=NUM_WORKERS, mp_context=ctx) as executor:
-        futures = {executor.submit(compute_metrics_worker, t): t[0] for t in sample_data}
+        futures = {executor.submit(compute_single_config_worker, t): t for t in tasks}
         with tqdm(total=len(futures), desc="Evaluating", ncols=80) as pbar:
             for future in as_completed(futures):
-                results_list = future.result()
-                all_results.extend(results_list)
+                all_results.append(future.result())
                 pbar.update(1)
 
     # Phase 3: 结果汇总
