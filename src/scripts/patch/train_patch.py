@@ -36,7 +36,7 @@ from pytorch_lightning.strategies import DDPStrategy
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
-from monai.networks.nets import MedNeXt
+from monai.networks.nets import SegResNetDS
 import monai.transforms as MT
 
 import sys
@@ -60,7 +60,7 @@ ITERATIONS_PER_EPOCH = 50  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 400
 BATCH_SIZE = 12
 ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 12 * 1 * 8 = 96
-LEARNING_RATE = 5e-4
+LEARNING_RATE = 2e-3  # 保守缩放: 1e-3 * 2
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
@@ -70,14 +70,10 @@ PRECISION = "16-mixed"
 EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
-# 模型 (MedNeXt-M)
-INIT_FILTERS = 32
-KERNEL_SIZE = 5  # MedNeXt-M 用 5
-BLOCKS_DOWN = (2, 2, 2, 2)
-BLOCKS_UP = (2, 2, 2, 2)
-BLOCKS_BOTTLENECK = 2
-DEEP_SUPERVISION = True
-DS_WEIGHTS = [1.0, 0.5, 0.25, 0.0, 0.0]  # 只监督前 3 个尺度
+# 模型 (SegResNetDS)
+INIT_FILTERS = 32  # MONAI 默认
+DS_DEPTH = 3
+DS_WEIGHTS = [1.0, 0.5, 0.25]
 
 # Loss (对齐原版)
 FOCAL_GAMMA = 2.0
@@ -477,7 +473,7 @@ class PatchDataModule(pl.LightningDataModule):
 
 
 class VesuviusPatchModule(pl.LightningModule):
-    """Lightning Module for Patch-based Training - MedNeXt-M"""
+    """Lightning Module for Patch-based Training - SegResNetDS"""
 
     def __init__(
         self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=NUM_EPOCHS
@@ -485,17 +481,12 @@ class VesuviusPatchModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
 
-        self.model = MedNeXt(
+        self.model = SegResNetDS(
             spatial_dims=3,
             in_channels=1,
             out_channels=2,
             init_filters=INIT_FILTERS,
-            kernel_size=KERNEL_SIZE,
-            blocks_down=BLOCKS_DOWN,
-            blocks_up=BLOCKS_UP,
-            blocks_bottleneck=BLOCKS_BOTTLENECK,
-            deep_supervision=DEEP_SUPERVISION,
-            use_residual_connection=True,
+            dsdepth=DS_DEPTH,
         )
 
         self.loss_fn = DiceFocalLoss(
@@ -515,8 +506,8 @@ class VesuviusPatchModule(pl.LightningModule):
 
         outputs = self(images)
 
-        # Deep Supervision (MedNeXt 返回 tuple)
-        if isinstance(outputs, (list, tuple)):
+        # Deep Supervision
+        if isinstance(outputs, list):
             total_loss = 0.0
             total_dice = 0.0
             total_focal = 0.0
@@ -577,7 +568,7 @@ class VesuviusPatchModule(pl.LightningModule):
         batch_size = images.shape[0]
 
         logits = self(images)
-        if isinstance(logits, (list, tuple)):
+        if isinstance(logits, list):
             logits = logits[0]
 
         loss_dict = self.loss_fn(logits, labels, return_dict=True)
@@ -673,7 +664,7 @@ def main():
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
     run_name = (
-        f"mednext_m_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
+        f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
         f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
     )
 
@@ -712,13 +703,10 @@ def main():
         )
 
     hparams = {
-        "model": "MedNeXt-M",
+        "model": "SegResNetDS",
         "patch_size": PATCH_SIZE,
         "init_filters": INIT_FILTERS,
-        "kernel_size": KERNEL_SIZE,
-        "blocks_down": BLOCKS_DOWN,
-        "blocks_up": BLOCKS_UP,
-        "deep_supervision": DEEP_SUPERVISION,
+        "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
@@ -765,7 +753,7 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     print("\n" + "=" * 60)
-    print(f"Patch-based Training - MedNeXt-M (DDP)")
+    print(f"Patch-based Training - SegResNetDS (DDP)")
     print("=" * 60)
     print(f"Patch Size:       {PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
@@ -778,9 +766,8 @@ def main():
     print(f"Val Patches:      {VAL_PATCHES} (fixed seed={VAL_SEED})")
     print(f"Val Batch:        {VAL_BATCH_SIZE}")
     print("-" * 60)
-    print(f"Model:            MedNeXt-M (filters={INIT_FILTERS}, kernel={KERNEL_SIZE}, DS={DEEP_SUPERVISION})")
+    print(f"Model:            SegResNetDS (filters={INIT_FILTERS}, depth={DS_DEPTH})")
     print(f"Loss:             DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
-    print(f"LR:               {LEARNING_RATE}")
     print(f"Data:             {data_dir}")
     print("=" * 60 + "\n")
 
