@@ -51,15 +51,15 @@ DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (160, 160, 160)  # 最小 volume 是 256³，160 安全
+PATCH_SIZE = (256, 256, 256)  # 256³ 全分辨率训练
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 50  # 每 epoch 的迭代次数 (每个 GPU)
-NUM_EPOCHS = 400
-BATCH_SIZE = 12
-ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 12 * 1 * 8 = 96
+NUM_EPOCHS = 200
+BATCH_SIZE = 4
+ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 4 * 1 * 8 = 32
 LEARNING_RATE = 2e-3  # 保守缩放: 1e-3 * 2
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
