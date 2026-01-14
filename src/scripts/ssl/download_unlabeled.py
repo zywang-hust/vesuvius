@@ -5,6 +5,7 @@
 
 import numpy as np
 import zarr
+import fsspec
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
@@ -41,6 +42,12 @@ VOLUMES = {
 }
 
 console = Console()
+
+
+def open_remote_zarr(url):
+    """用 fsspec 打开远程 zarr"""
+    store = fsspec.get_mapper(url)
+    return zarr.open(store, mode='r')
 
 
 class DownloadStats:
@@ -103,7 +110,7 @@ def process_volume(name, url, overall_progress, overall_task):
 
     # 打开远程 zarr
     with console.status(f"[yellow]连接 {name}...[/yellow]"):
-        vol = zarr.open(url, mode='r')
+        vol = open_remote_zarr(url)
     D, H, W = vol.shape
     console.print(f"  Shape: [green]{D} × {H} × {W}[/green]")
 
@@ -194,7 +201,7 @@ def main():
     total_tasks = 0
     volume_info = {}
     for name, url in VOLUMES.items():
-        vol = zarr.open(url, mode='r')
+        vol = open_remote_zarr(url)
         D, H, W = vol.shape
         n_blocks = (D // BLOCK_SIZE) * (H // BLOCK_SIZE) * (W // BLOCK_SIZE)
         volume_info[name] = {"shape": (D, H, W), "blocks": n_blocks}
