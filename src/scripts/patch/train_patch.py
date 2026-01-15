@@ -494,10 +494,16 @@ class PatchDataModule(pl.LightningDataModule):
         if isinstance(labels, np.ndarray):
             labels = torch.from_numpy(labels)
 
-        images = images.to(device, non_blocking=True).float()
         if USE_CHANNELS_LAST_3D:
-            images = images.contiguous(memory_format=torch.channels_last_3d)
-        labels = labels.to(device, non_blocking=True).long()
+            images = images.to(
+                device,
+                non_blocking=True,
+                dtype=torch.float32,
+                memory_format=torch.channels_last_3d,
+            )
+        else:
+            images = images.to(device, non_blocking=True, dtype=torch.float32)
+        labels = labels.to(device, non_blocking=True, dtype=torch.long)
 
         return images, labels
 
@@ -550,6 +556,8 @@ class VesuviusPatchModule(pl.LightningModule):
             init_filters=INIT_FILTERS,
             dsdepth=DS_DEPTH,
         )
+        if USE_CHANNELS_LAST_3D:
+            self.model = self.model.to(memory_format=torch.channels_last_3d)
 
         self.loss_fn = DiceFocalLoss(
             ignore_index=IGNORE_LABEL,
@@ -563,8 +571,6 @@ class VesuviusPatchModule(pl.LightningModule):
         return self.model(x)
 
     def on_fit_start(self):
-        if USE_CHANNELS_LAST_3D:
-            self.model = self.model.to(memory_format=torch.channels_last_3d)
         if ENABLE_TORCH_COMPILE and hasattr(torch, "compile") and not self._compiled:
             self.model = torch.compile(self.model, mode=COMPILE_MODE)
             self._compiled = True
