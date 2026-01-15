@@ -67,12 +67,17 @@ WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 
+# 吞吐优化
+ENABLE_TORCH_COMPILE = True  # 需要 PyTorch 2.x
+COMPILE_MODE = "max-autotune"  # 更高吞吐，首次编译更慢
+USE_CHANNELS_LAST_3D = True
+
 # Early Stopping (对齐原版)
 EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
 # 模型 (SegResNetDS)
-INIT_FILTERS = 32  # MONAI 默认
+INIT_FILTERS = 48
 DS_DEPTH = 3
 DS_WEIGHTS = [1.0, 0.5, 0.25]
 
@@ -490,6 +495,8 @@ class PatchDataModule(pl.LightningDataModule):
             labels = torch.from_numpy(labels)
 
         images = images.to(device, non_blocking=True).float()
+        if USE_CHANNELS_LAST_3D:
+            images = images.contiguous(memory_format=torch.channels_last_3d)
         labels = labels.to(device, non_blocking=True).long()
 
         return images, labels
@@ -534,6 +541,7 @@ class VesuviusPatchModule(pl.LightningModule):
     ):
         super().__init__()
         self.save_hyperparameters()
+        self._compiled = False
 
         self.model = SegResNetDS(
             spatial_dims=3,
@@ -553,6 +561,13 @@ class VesuviusPatchModule(pl.LightningModule):
 
     def forward(self, x):
         return self.model(x)
+
+    def on_fit_start(self):
+        if USE_CHANNELS_LAST_3D:
+            self.model = self.model.to(memory_format=torch.channels_last_3d)
+        if ENABLE_TORCH_COMPILE and hasattr(torch, "compile") and not self._compiled:
+            self.model = torch.compile(self.model, mode=COMPILE_MODE)
+            self._compiled = True
 
     def training_step(self, batch, batch_idx):
         images, labels = batch
