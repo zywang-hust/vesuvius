@@ -15,11 +15,6 @@ Patch-based 训练脚本 - nnUNet 风格 (多卡 DDP 支持)
 import os
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["TORCHINDUCTOR_MAX_AUTOTUNE"] = "0"
-os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_GEMM"] = "0"
-os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_CONV"] = "0"
-
-import inspect
 import pickle
 import time
 from datetime import datetime
@@ -72,8 +67,6 @@ GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 
 # 吞吐优化
-ENABLE_TORCH_COMPILE = True  # reduce-overhead + 关闭 max_autotune
-COMPILE_MODE = "reduce-overhead"
 USE_CHANNELS_LAST_3D = True
 
 # Early Stopping (对齐原版)
@@ -551,7 +544,6 @@ class VesuviusPatchModule(pl.LightningModule):
     ):
         super().__init__()
         self.save_hyperparameters()
-        self._compiled = False
 
         self.model = SegResNetDS(
             spatial_dims=3,
@@ -574,21 +566,6 @@ class VesuviusPatchModule(pl.LightningModule):
     def forward(self, x):
         return self.model(x)
 
-    def on_fit_start(self):
-        if ENABLE_TORCH_COMPILE and hasattr(torch, "compile") and not self._compiled:
-            try:
-                import torch._inductor.config as inductor_config
-
-                inductor_config.max_autotune = False
-                if hasattr(inductor_config, "max_autotune_gemm"):
-                    inductor_config.max_autotune_gemm = False
-                if hasattr(inductor_config, "max_autotune_conv"):
-                    inductor_config.max_autotune_conv = False
-            except Exception:
-                pass
-            self.model = torch.compile(self.model, mode=COMPILE_MODE)
-            self._compiled = True
-
     def training_step(self, batch, batch_idx):
         images, labels = batch
         batch_size = images.shape[0]
@@ -597,21 +574,18 @@ class VesuviusPatchModule(pl.LightningModule):
 
         # Deep Supervision
         if isinstance(outputs, list):
-            labels_float = labels.float()
-            labels_pyramid = [labels]
-            for i in range(1, len(outputs)):
-                scale = 2**i
-                labels_scaled = torch.nn.functional.interpolate(
-                    labels_float, scale_factor=1 / scale, mode="nearest"
-                ).long()
-                labels_pyramid.append(labels_scaled)
-
             total_loss = 0.0
             total_dice = 0.0
             total_focal = 0.0
-            for i, (logits, labels_scaled) in enumerate(
-                zip(outputs, labels_pyramid)
-            ):
+            for i, logits in enumerate(outputs):
+                if i > 0:
+                    scale = 2**i
+                    labels_scaled = torch.nn.functional.interpolate(
+                        labels.float(), scale_factor=1 / scale, mode="nearest"
+                    ).long()
+                else:
+                    labels_scaled = labels
+
                 loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
                 total_loss += self.ds_weights[i] * loss_dict["loss"]
                 total_dice += self.ds_weights[i] * loss_dict["dice"]
@@ -698,26 +672,11 @@ class VesuviusPatchModule(pl.LightningModule):
         return {"val_loss": loss_val, "val_dice": dice}
 
     def configure_optimizers(self):
-        fused_available = False
-        if torch.cuda.is_available():
-            try:
-                fused_available = "fused" in inspect.signature(AdamW).parameters
-            except (TypeError, ValueError):
-                fused_available = False
-
-        if fused_available:
-            optimizer = AdamW(
-                self.parameters(),
-                lr=self.hparams.lr,
-                weight_decay=self.hparams.weight_decay,
-                fused=True,
-            )
-        else:
-            optimizer = AdamW(
-                self.parameters(),
-                lr=self.hparams.lr,
-                weight_decay=self.hparams.weight_decay,
-            )
+        optimizer = AdamW(
+            self.parameters(),
+            lr=self.hparams.lr,
+            weight_decay=self.hparams.weight_decay,
+        )
 
         warmup_scheduler = LambdaLR(
             optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
@@ -839,7 +798,6 @@ def main():
             find_unused_parameters=False,
             static_graph=True,
             gradient_as_bucket_view=True,
-            broadcast_buffers=False,
         )
     else:
         strategy = "auto"
