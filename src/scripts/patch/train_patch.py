@@ -68,7 +68,7 @@ GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
 
 # 吞吐优化
-ENABLE_TORCH_COMPILE = True  # 需要 PyTorch 2.x
+ENABLE_TORCH_COMPILE = False  # 关闭以避免 triton autotune 噪声/开销
 COMPILE_MODE = "max-autotune"  # 更高吞吐，首次编译更慢
 USE_CHANNELS_LAST_3D = True
 
