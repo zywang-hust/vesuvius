@@ -17,6 +17,7 @@ import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import pickle
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
@@ -51,16 +52,16 @@ DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (256, 256, 256)  # 256³ 全分辨率训练
+PATCH_SIZE = (160, 160, 160)  # 160³ patch 训练
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 50  # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
-BATCH_SIZE = 4
-ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 4 * 1 * 8 = 32
-LEARNING_RATE = 5e-4  # 256³ 训练，降低学习率
+BATCH_SIZE = 8
+ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 8 * 1 * 8 = 64
+LEARNING_RATE = 5e-4  # 160³ 训练，降低学习率
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
 GRADIENT_CLIP_VAL = 1.0
@@ -87,7 +88,12 @@ VAL_BATCH_SIZE = 8  # 验证时的 batch size
 VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 
 # DataLoader
-NUM_WORKERS = 2  # DDP 环境下减少
+NUM_WORKERS = 10  # DDP 环境下增加并发
+PREFETCH_FACTOR = 2
+
+# Profiling (控制台输出)
+ENABLE_PROFILING = True
+PROFILE_LOG_EVERY = 20
 
 # 多卡配置 (设为 1 则退化到单卡)
 NUM_DEVICES = 8
@@ -121,6 +127,7 @@ class PatchDataset(IterableDataset):
         num_patches: int = 250,
         batch_size: int = 2,
         is_train: bool = True,
+        transforms=None,
         seed: Optional[int] = None,  # 固定种子用于验证
         rank: int = 0,  # DDP rank
         world_size: int = 1,  # DDP world size
@@ -133,6 +140,7 @@ class PatchDataset(IterableDataset):
         self.num_patches = num_patches
         self.batch_size = batch_size
         self.is_train = is_train
+        self.transforms = transforms
         self.seed = seed
         self.rank = rank
         self.world_size = world_size
@@ -242,21 +250,24 @@ class PatchDataset(IterableDataset):
 
     def __iter__(self):
         """生成器：每次迭代返回一个 batch"""
-        # 验证时固定种子，训练时每个 rank 使用不同种子
-        if self.seed is not None:
-            # 验证: 每个 rank 用 seed + rank，确保不重复但可复现
-            rng = np.random.RandomState(self.seed + self.rank)
-        else:
-            # 训练: 每个 rank 用不同的随机种子 (基于时间和 rank)
-            import time
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        num_workers = worker_info.num_workers if worker_info is not None else 1
 
-            rng = np.random.RandomState(
-                int(time.time() * 1000) % (2**31) + self.rank * 10000
+        # 验证时固定种子，训练时每个 rank + worker 使用不同种子
+        if self.seed is not None:
+            base_seed = self.seed + self.rank * 1000 + worker_id
+        else:
+            base_seed = (
+                int(time.time() * 1000) % (2**31)
+                + self.rank * 10000
+                + worker_id * 100
             )
+        rng = np.random.RandomState(base_seed)
 
         num_iterations = (self.num_patches + self.batch_size - 1) // self.batch_size
 
-        for _ in range(num_iterations):
+        for _ in range(worker_id, num_iterations, num_workers):
             # 有放回随机选择 batch_size 个 volume
             selected_ids = rng.choice(self.vol_ids, self.batch_size, replace=True)
 
@@ -274,12 +285,26 @@ class PatchDataset(IterableDataset):
                 image, label = self._load_volume(vol_id)
                 patch_img, patch_lbl = self._crop_patch(image, label, center, rng)
 
+                if self.transforms is not None:
+                    data = {"image": patch_img, "label": patch_lbl}
+                    data = self.transforms(data)
+                    patch_img = data["image"]
+                    patch_lbl = data["label"]
+
+                if isinstance(patch_img, np.ndarray):
+                    patch_img = torch.from_numpy(patch_img)
+                if isinstance(patch_lbl, np.ndarray):
+                    patch_lbl = torch.from_numpy(patch_lbl)
+
+                patch_img = patch_img.float()
+                patch_lbl = patch_lbl.to(torch.uint8)
+
                 batch_images.append(patch_img)
                 batch_labels.append(patch_lbl)
 
             # Stack batch
-            images = np.stack(batch_images)  # (B, 1, D, H, W)
-            labels = np.stack(batch_labels)  # (B, 1, D, H, W)
+            images = torch.stack(batch_images)  # (B, 1, D, H, W)
+            labels = torch.stack(batch_labels)  # (B, 1, D, H, W)
 
             yield images, labels
 
@@ -415,6 +440,7 @@ class PatchDataModule(pl.LightningDataModule):
             * self.batch_size,  # 每 epoch 的 patch 总数
             batch_size=self.batch_size,
             is_train=True,
+            transforms=self.train_transforms,
             seed=None,  # 训练不固定种子
             rank=rank,
             world_size=world_size,
@@ -424,6 +450,8 @@ class PatchDataModule(pl.LightningDataModule):
             batch_size=None,  # dataset 已经返回 batch
             num_workers=self.num_workers,
             pin_memory=True,
+            persistent_workers=self.num_workers > 0,
+            prefetch_factor=PREFETCH_FACTOR if self.num_workers > 0 else None,
         )
 
     def val_dataloader(self):
@@ -437,6 +465,7 @@ class PatchDataModule(pl.LightningDataModule):
             num_patches=self.val_patches,  # 200 个 patch
             batch_size=self.val_batch_size,  # batch=8
             is_train=False,
+            transforms=self.val_transforms,
             seed=self.val_seed,  # 固定种子保证可比
             rank=rank,
             world_size=world_size,
@@ -446,30 +475,55 @@ class PatchDataModule(pl.LightningDataModule):
             batch_size=None,
             num_workers=self.num_workers,
             pin_memory=True,
+            persistent_workers=self.num_workers > 0,
+            prefetch_factor=PREFETCH_FACTOR if self.num_workers > 0 else None,
         )
 
     def on_after_batch_transfer(self, batch, dataloader_idx):
-        """GPU 上的数据增强"""
+        """仅做 H2D，增强留在 DataLoader worker"""
         images, labels = batch
         device = self.trainer.strategy.root_device
 
-        # 处理 numpy/tensor 兼容 (num_workers>0 时 DataLoader 自动转 Tensor)
         if isinstance(images, np.ndarray):
-            images = torch.from_numpy(images).float().to(device)
-            labels = torch.from_numpy(labels).to(device)
-        else:
-            images = images.float().to(device)
-            labels = labels.to(device)
+            images = torch.from_numpy(images)
+        if isinstance(labels, np.ndarray):
+            labels = torch.from_numpy(labels)
 
-        if self.trainer.training:
-            # 逐样本增强 - 直接在原 tensor 上操作避免显存翻倍
-            for i in range(images.shape[0]):
-                data = {"image": images[i], "label": labels[i]}
-                data = self.train_transforms(data)
-                images[i] = data["image"]
-                labels[i] = data["label"]
+        images = images.to(device, non_blocking=True).float()
+        labels = labels.to(device, non_blocking=True).long()
 
-        return images, labels.long()
+        return images, labels
+
+
+class StepTimeLogger(pl.Callback):
+    """轻量级 step 计时，直接输出到控制台"""
+
+    def __init__(self, enabled: bool, log_every: int = 20):
+        self.enabled = enabled
+        self.log_every = log_every
+        self._last_batch_end = None
+        self._batch_start = None
+        self._data_time = None
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        self._data_time = now - self._last_batch_end if self._last_batch_end else None
+        self._batch_start = now
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if not self.enabled:
+            return
+        end = time.perf_counter()
+        batch_time = end - self._batch_start if self._batch_start else None
+        if trainer.is_global_zero and self.log_every > 0:
+            if batch_idx % self.log_every == 0:
+                data_time = self._data_time if self._data_time is not None else -1.0
+                print(
+                    f"[profile] step={batch_idx} data={data_time:.3f}s batch={batch_time:.3f}s"
+                )
+        self._last_batch_end = end
 
 
 class VesuviusPatchModule(pl.LightningModule):
@@ -691,6 +745,11 @@ def main():
     callbacks = [checkpoint_callback, early_stop]
     if is_rank0:
         callbacks.append(lr_monitor)
+    callbacks.append(
+        StepTimeLogger(
+            enabled=ENABLE_PROFILING and is_rank0, log_every=PROFILE_LOG_EVERY
+        )
+    )
 
     wandb_logger = None
     if is_rank0:
