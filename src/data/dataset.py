@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List, Tuple, Optional
 
 import numpy as np
+import time
 import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -115,6 +116,7 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.profile_sync_cuda = profile_sync_cuda
         self.use_channels_last_3d = use_channels_last_3d
         self._last_aug_time = 0.0
+        self._last_h2d_time = 0.0
 
     def _get_train_transforms(self):
         """训练增强 (image, label 同步变换)"""
@@ -179,6 +181,11 @@ class VesuviusDataModule(pl.LightningDataModule):
         )
 
     def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        timing = self.profile_timing and getattr(self.trainer, "training", False)
+        if timing and self.profile_sync_cuda and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter() if timing else None
+
         images, labels, frag_ids = batch
         if self.use_channels_last_3d:
             images = images.to(
@@ -192,6 +199,14 @@ class VesuviusDataModule(pl.LightningDataModule):
 
         labels = labels.to(device, non_blocking=True, dtype=torch.long)
         self._last_aug_time = 0.0
+
+        if timing:
+            if self.profile_sync_cuda and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self._last_h2d_time = time.perf_counter() - t0
+        else:
+            self._last_h2d_time = 0.0
+
         return images, labels, frag_ids
 
 

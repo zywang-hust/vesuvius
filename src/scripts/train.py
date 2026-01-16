@@ -94,9 +94,10 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # Profiling（关闭）
 ENABLE_PROFILING = False
+PROFILE_TO_FILE = False  # 默认不落盘，直接控制台输出
 PROFILE_WARMUP_STEPS = 5
-PROFILE_STEPS = 50
-PROFILE_LOG_EVERY = 10
+PROFILE_STEPS = 200
+PROFILE_LOG_EVERY = 20
 PROFILE_DIR = "../logs/profile"
 PROFILE_SYNC_CUDA = True
 # ========================================================================
@@ -287,6 +288,7 @@ class StepProfiler(pl.Callback):
     def __init__(
         self,
         enabled: bool,
+        to_file: bool,
         warmup_steps: int,
         max_steps: int,
         log_every: int,
@@ -294,6 +296,7 @@ class StepProfiler(pl.Callback):
         sync_cuda: bool = True,
     ):
         self.enabled = enabled
+        self.to_file = to_file
         self.warmup_steps = warmup_steps
         self.max_steps = max_steps
         self.log_every = log_every
@@ -317,12 +320,13 @@ class StepProfiler(pl.Callback):
     def on_fit_start(self, trainer, pl_module):
         if not self.enabled:
             return
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        path = (
-            self.out_dir
-            / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
-        )
-        self._fh = open(path, "w", encoding="utf-8")
+        if self.to_file:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            path = (
+                self.out_dir
+                / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
+            )
+            self._fh = open(path, "w", encoding="utf-8")
         self._last_batch_end = time.perf_counter()
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
@@ -412,6 +416,9 @@ class StepProfiler(pl.Callback):
                 "data_time_s": self._data_time,
                 "data_loading_s": data_loading,
                 "aug_time_s": aug_time,
+                "h2d_time_s": getattr(trainer.datamodule, "_last_h2d_time", None)
+                if trainer.datamodule is not None
+                else None,
                 "fwd_time_s": fwd_time,
                 "bwd_time_s": bwd_time,
                 "opt_time_s": opt_time,
@@ -420,14 +427,49 @@ class StepProfiler(pl.Callback):
                 "mem_alloc_mb": mem_alloc,
                 "mem_reserved_mb": mem_reserved,
             }
-            self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            self._fh.flush()
+            if self._fh is not None:
+                self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                self._fh.flush()
 
             self._profiled += 1
-            if self.log_every > 0 and self._profiled % self.log_every == 0:
-                avg = self._profiled / max(1e-6, (end - self._start_time))
+            if (
+                trainer.is_global_zero
+                and self.log_every > 0
+                and (self._profiled == 1 or batch_idx % self.log_every == 0)
+            ):
+                wait_s = self._data_time if self._data_time is not None else -1.0
+                h2d_s = record["h2d_time_s"]
+                batch_s = batch_time if batch_time is not None else -1.0
+
+                fwd_s = record["fwd_time_s"] if record["fwd_time_s"] is not None else -1.0
+                bwd_s = record["bwd_time_s"] if record["bwd_time_s"] is not None else -1.0
+                opt_s = record["opt_time_s"] if record["opt_time_s"] is not None else -1.0
+
+                other_s = -1.0
+                if batch_time is not None and fwd_time is not None and bwd_time is not None:
+                    other_s = batch_time - fwd_time - bwd_time - (opt_time or 0.0)
+
+                total_s = 0.0
+                if wait_s is not None and wait_s > 0:
+                    total_s += wait_s
+                if batch_s is not None and batch_s > 0:
+                    total_s += batch_s
+                step_per_s = (1.0 / total_s) if total_s > 0 else -1.0
+
+                mem = ""
+                if mem_alloc is not None and mem_reserved is not None:
+                    mem = f" mem={mem_alloc:.0f}/{mem_reserved:.0f}MB"
+
+                h2d_str = "-"
+                if h2d_s is not None:
+                    h2d_str = f"{h2d_s:.3f}s"
+
+                opt_str = "-" if opt_time is None else f"{opt_time:.3f}s"
+                other_str = "-" if other_s < 0 else f"{other_s:.3f}s"
                 print(
-                    f"[profile] steps={self._profiled}/{self.max_steps}, avg_steps_per_s={avg:.2f}"
+                    f"[profile] step={batch_idx} wait={wait_s:.3f}s h2d={h2d_str} "
+                    f"fwd={fwd_s:.3f}s bwd={bwd_s:.3f}s opt={opt_str} other={other_str} "
+                    f"batch={batch_s:.3f}s step/s={step_per_s:.2f}{mem}"
                 )
 
         if self._seen == self.warmup_steps:
@@ -504,6 +546,7 @@ def main():
         callbacks.append(lr_monitor)
     profile_cb = StepProfiler(
         enabled=ENABLE_PROFILING and is_rank0,
+        to_file=PROFILE_TO_FILE,
         warmup_steps=PROFILE_WARMUP_STEPS,
         max_steps=PROFILE_STEPS,
         log_every=PROFILE_LOG_EVERY,
