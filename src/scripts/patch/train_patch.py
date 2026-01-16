@@ -51,9 +51,9 @@ DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (160, 160, 160)  # 160³ patch 训练 (网络输入)
+PATCH_SIZE = (192, 192, 192)  # 192³ patch 训练 (网络输入)
 # 为减少旋转带来的 padding，训练时先采更大的 patch 再裁回 PATCH_SIZE
-SAMPLE_PATCH_SIZE = (160, 240, 240)
+SAMPLE_PATCH_SIZE = (192, 256, 256)
 ROTATE_RANGE_RAD = 0.52  # ±30° on all axes
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
@@ -91,6 +91,12 @@ VAL_RATIO = 0.1
 VAL_PATCHES = 200  # 验证时采样的 patch 数（固定种子）
 VAL_BATCH_SIZE = 8  # 验证时的 batch size
 VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
+
+# K-Fold (n-fold + ensemble: 训练每个 fold，推理再做 ensemble)
+NUM_FOLDS = 4
+FOLD_INDEX = int(os.environ.get("FOLD", "0"))
+KFOLD_SHUFFLE = True
+KFOLD_SEED = 42
 
 # DataLoader
 NUM_WORKERS = 10  # DDP 环境下增加并发
@@ -416,10 +422,35 @@ class PatchDataModule(pl.LightningDataModule):
         # 获取所有 vol_ids
         all_vol_ids = sorted(self.class_locations.keys())
 
-        # 顺序划分
-        train_size = int(len(all_vol_ids) * (1 - self.val_ratio))
-        self.train_vol_ids = all_vol_ids[:train_size]
-        self.val_vol_ids = all_vol_ids[train_size:]
+        # K-Fold 划分 (用于 n-fold 训练 + ensemble)
+        if NUM_FOLDS > 1:
+            if not (0 <= FOLD_INDEX < NUM_FOLDS):
+                raise ValueError(
+                    f"Invalid FOLD={FOLD_INDEX}, expected 0 <= FOLD < {NUM_FOLDS}"
+                )
+
+            if KFOLD_SHUFFLE:
+                rng = np.random.RandomState(KFOLD_SEED)
+                rng.shuffle(all_vol_ids)
+
+            folds = np.array_split(all_vol_ids, NUM_FOLDS)
+            self.val_vol_ids = list(folds[FOLD_INDEX])
+            self.train_vol_ids = [
+                vid
+                for fold_i, fold_ids in enumerate(folds)
+                if fold_i != FOLD_INDEX
+                for vid in fold_ids
+            ]
+            print(
+                f"KFold split: folds={NUM_FOLDS} fold={FOLD_INDEX} "
+                f"(shuffle={KFOLD_SHUFFLE}, seed={KFOLD_SEED}) "
+                f"(ignore val_ratio={self.val_ratio})"
+            )
+        else:
+            # 顺序划分 (holdout)
+            train_size = int(len(all_vol_ids) * (1 - self.val_ratio))
+            self.train_vol_ids = all_vol_ids[:train_size]
+            self.val_vol_ids = all_vol_ids[train_size:]
 
         print(f"Train volumes: {len(self.train_vol_ids)}")
         print(f"Val volumes:   {len(self.val_vol_ids)}")
@@ -735,7 +766,7 @@ def main():
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
     run_name = (
-        f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
+        f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}_fold{FOLD_INDEX}"
         f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
     )
 
@@ -770,10 +801,17 @@ def main():
 
     wandb_logger = None
     if is_rank0:
+        wandb_group_default = (
+            f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
+            f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}"
+        )
+        wandb_group = os.environ.get("WANDB_GROUP", wandb_group_default)
         wandb_logger = WandbLogger(
             entity=WANDB_ENTITY,
             project=WANDB_PROJECT,
             name=run_name,
+            group=wandb_group,
+            tags=[f"kfold{NUM_FOLDS}", f"fold{FOLD_INDEX}"],
             save_dir="../../../logs",
             offline=False,
         )
@@ -794,6 +832,10 @@ def main():
         "iterations_per_epoch": ITERATIONS_PER_EPOCH,
         "oversample_foreground": OVERSAMPLE_FOREGROUND_PERCENT,
         "num_devices": NUM_DEVICES,
+        "num_folds": NUM_FOLDS,
+        "fold_index": FOLD_INDEX,
+        "kfold_shuffle": KFOLD_SHUFFLE,
+        "kfold_seed": KFOLD_SEED,
     }
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
@@ -837,6 +879,8 @@ def main():
     print(f"Train Batch:      {BATCH_SIZE}")
     print(f"Accumulate:       {ACCUMULATE_GRAD_BATCHES}")
     print(f"Devices:          {NUM_DEVICES} (nodes={NUM_NODES})")
+    if NUM_FOLDS > 1:
+        print(f"KFold:            {NUM_FOLDS} folds (fold={FOLD_INDEX})")
     print(f"Effective Batch:  {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
     print(f"Patches/Epoch:    {ITERATIONS_PER_EPOCH * BATCH_SIZE} (per GPU)")
     print(f"Oversample FG:    {OVERSAMPLE_FOREGROUND_PERCENT * 100:.0f}%")
