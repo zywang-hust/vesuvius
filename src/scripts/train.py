@@ -3,7 +3,7 @@
 本地训练脚本 - Vesuvius Challenge Surface Detection
 
 - Model: SegResNetDS (Deep Supervision)
-- Loss: DiceFocalLoss (Dice + Focal)
+- Loss: AsymmetricUnifiedFocalLossIgnore (Asymmetric Focal CE + Focal Tversky)
 - Input: 160³
 - Data: ../data/npy_160
 """
@@ -36,7 +36,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
 from core.models import build_model
-from losses.dice_focal import DiceFocalLoss
+from losses.asymmetric_unified_focal import AsymmetricUnifiedFocalLossIgnore
 from data.dataset import VesuviusDataModule
 
 
@@ -61,10 +61,11 @@ INIT_FILTERS = 32
 DS_DEPTH = 3  # Deep Supervision 层数
 DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
 
-# DiceFocalLoss 参数
-FOCAL_GAMMA = 2.0
-FOCAL_ALPHA = 0.75  # 前景权重
-LABEL_SMOOTHING = 0.0  # 关闭 label smoothing
+# AsymmetricUnifiedFocalLossIgnore 参数
+AUF_WEIGHT = 0.5  # weight * focal_ce + (1-weight) * focal_tversky
+AUF_GAMMA = 2.0  # background focal exponent
+AUF_GAMMA_TVERSKY = 0.75  # foreground Tversky focal exponent
+AUF_DELTA = 0.7  # larger -> higher recall (penalize FN more)
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -99,7 +100,7 @@ PROFILE_SYNC_CUDA = True
 
 # ==================== Model ====================
 class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNetDS with DiceFocalLoss"""
+    """Lightning Module - SegResNetDS with AsymmetricUnifiedFocalLossIgnore"""
 
     def __init__(
         self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS
@@ -114,11 +115,12 @@ class VesuviusModule(pl.LightningModule):
             init_filters=INIT_FILTERS,
         )
 
-        self.loss_fn = DiceFocalLoss(
+        self.loss_fn = AsymmetricUnifiedFocalLossIgnore(
             ignore_index=2,
-            gamma=FOCAL_GAMMA,
-            alpha=FOCAL_ALPHA,
-            label_smoothing=LABEL_SMOOTHING,
+            weight=AUF_WEIGHT,
+            gamma=AUF_GAMMA,
+            gamma_tversky=AUF_GAMMA_TVERSKY,
+            delta=AUF_DELTA,
         )
         self.ds_weights = DS_WEIGHTS
 
@@ -134,7 +136,7 @@ class VesuviusModule(pl.LightningModule):
         # Deep Supervision: 多尺度输出
         if isinstance(outputs, list):
             total_loss = 0.0
-            total_dice = 0.0
+            total_tversky = 0.0
             total_focal = 0.0
             for i, logits in enumerate(outputs):
                 # 下采样labels到对应尺度
@@ -160,18 +162,18 @@ class VesuviusModule(pl.LightningModule):
 
                 loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
                 total_loss += self.ds_weights[i] * loss_dict["loss"]
-                total_dice += self.ds_weights[i] * loss_dict["dice"]
+                total_tversky += self.ds_weights[i] * loss_dict["tversky"]
                 total_focal += self.ds_weights[i] * loss_dict["focal"]
 
             # 归一化
             weight_sum = sum(self.ds_weights[: len(outputs)])
             loss_val = total_loss / weight_sum
-            dice_val = total_dice / weight_sum
+            tversky_val = total_tversky / weight_sum
             focal_val = total_focal / weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
             loss_val = loss_dict["loss"]
-            dice_val = loss_dict["dice"]
+            tversky_val = loss_dict["tversky"]
             focal_val = loss_dict["focal"]
 
         self.log(
@@ -184,15 +186,15 @@ class VesuviusModule(pl.LightningModule):
             batch_size=batch_size,
         )
         self.log(
-            "train/dice_loss",
-            dice_val,
+            "train/tversky_loss",
+            tversky_val,
             on_step=False,
             on_epoch=True,
             sync_dist=True,
             batch_size=batch_size,
         )
         self.log(
-            "train/focal_loss",
+            "train/asy_focal_loss",
             focal_val,
             on_step=False,
             on_epoch=True,
@@ -512,20 +514,19 @@ def main():
             offline=False,
         )
 
-    hparams = {
-        "model": "SegResNetDS",
-        "input_size": MODEL_INPUT_SIZE,
-        "batch_size": BATCH_SIZE,
-        "accumulate": ACCUMULATE_GRAD_BATCHES,
-        "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
-        "lr": LEARNING_RATE,
-        "precision": PRECISION,
-        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})",
-        "init_filters": INIT_FILTERS,
-        "ds_depth": DS_DEPTH,
-        "ds_weights": DS_WEIGHTS,
-        "label_smoothing": LABEL_SMOOTHING,
-    }
+        hparams = {
+            "model": "SegResNetDS",
+            "input_size": MODEL_INPUT_SIZE,
+            "batch_size": BATCH_SIZE,
+            "accumulate": ACCUMULATE_GRAD_BATCHES,
+            "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
+            "lr": LEARNING_RATE,
+            "precision": PRECISION,
+            "loss": f"AsyUFLIgnore(w={AUF_WEIGHT}, γ={AUF_GAMMA}, γ_t={AUF_GAMMA_TVERSKY}, δ={AUF_DELTA})",
+            "init_filters": INIT_FILTERS,
+            "ds_depth": DS_DEPTH,
+            "ds_weights": DS_WEIGHTS,
+        }
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
 
@@ -568,7 +569,7 @@ def main():
     print(f"Devices:     {NUM_DEVICES} (nodes={NUM_NODES})")
     print(f"Effective:   {BATCH_SIZE * ACCUMULATE_GRAD_BATCHES * NUM_DEVICES}")
     print(
-        f"Loss:        DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})"
+        f"Loss:        AsyUFLIgnore(w={AUF_WEIGHT}, γ={AUF_GAMMA}, γ_t={AUF_GAMMA_TVERSKY}, δ={AUF_DELTA})"
     )
     print(f"Data:        {DATA_DIR}")
     print("=" * 60 + "\n")
