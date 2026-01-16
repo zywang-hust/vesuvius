@@ -51,7 +51,10 @@ DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (160, 160, 160)  # 160³ patch 训练
+PATCH_SIZE = (160, 160, 160)  # 160³ patch 训练 (网络输入)
+# 为减少旋转带来的 padding，训练时先采更大的 patch 再裁回 PATCH_SIZE
+SAMPLE_PATCH_SIZE = (160, 240, 240)
+ROTATE_RANGE_RAD = 0.52  # ±30° on all axes
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
@@ -74,7 +77,7 @@ EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
 # 模型 (SegResNetDS)
-INIT_FILTERS = 48
+INIT_FILTERS = 32
 DS_DEPTH = 3
 DS_WEIGHTS = [1.0, 0.5, 0.25]
 
@@ -323,11 +326,12 @@ def get_train_transforms():
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
+            MT.RandRotate90d(keys=keys, prob=0.5, spatial_axes=(1, 2)),
             MT.RandRotated(
                 keys=keys,
-                range_x=0.52,
-                range_y=0.52,
-                range_z=0.52,
+                range_x=ROTATE_RANGE_RAD,
+                range_y=ROTATE_RANGE_RAD,
+                range_z=ROTATE_RANGE_RAD,
                 prob=0.5,
                 keep_size=True,
                 mode=["bilinear", "nearest"],
@@ -351,6 +355,7 @@ def get_train_transforms():
                 fill_value=0.0,
                 prob=0.5,
             ),
+            MT.CenterSpatialCropd(keys=keys, roi_size=PATCH_SIZE),
         ]
     )
 
@@ -436,7 +441,7 @@ class PatchDataModule(pl.LightningDataModule):
             data_dir=str(self.data_dir),
             vol_ids=self.train_vol_ids,
             class_locations=self.class_locations,
-            patch_size=self.patch_size,
+            patch_size=SAMPLE_PATCH_SIZE,
             oversample_foreground_percent=OVERSAMPLE_FOREGROUND_PERCENT,
             num_patches=self.num_patches_per_epoch
             * self.batch_size,  # 每 epoch 的 patch 总数
@@ -776,6 +781,7 @@ def main():
     hparams = {
         "model": "SegResNetDS",
         "patch_size": PATCH_SIZE,
+        "sample_patch_size": SAMPLE_PATCH_SIZE,
         "init_filters": INIT_FILTERS,
         "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
@@ -827,6 +833,7 @@ def main():
     print(f"Patch-based Training - SegResNetDS (DDP)")
     print("=" * 60)
     print(f"Patch Size:       {PATCH_SIZE}")
+    print(f"Sample Patch:     {SAMPLE_PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
     print(f"Accumulate:       {ACCUMULATE_GRAD_BATCHES}")
     print(f"Devices:          {NUM_DEVICES} (nodes={NUM_NODES})")
