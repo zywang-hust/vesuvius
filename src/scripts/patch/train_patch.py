@@ -53,7 +53,7 @@ CLASS_LOCATIONS_FILE = "class_locations.pkl"
 # Patch 采样
 PATCH_SIZE = (192, 192, 192)  # 192³ patch 训练 (网络输入)
 # 为减少旋转带来的 padding，训练时先采更大的 patch 再裁回 PATCH_SIZE
-SAMPLE_PATCH_SIZE = (192, 256, 256)
+SAMPLE_PATCH_SIZE = (256, 256, 256)
 ROTATE_RANGE_RAD = 0.52  # ±30° on all axes
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
@@ -781,11 +781,11 @@ def main():
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../../../logs/{run_name}/checkpoints",
-        filename="epoch_{epoch:03d}_dice_{val/dice_score:.4f}",
+        filename="best",
         monitor="val/dice_score",
         mode="max",
-        save_top_k=3,
-        save_last=True,
+        save_top_k=1,
+        save_last=False,
         auto_insert_metric_name=False,
     )
 
