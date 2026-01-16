@@ -2,17 +2,16 @@
 Dataset for Vesuvius Challenge
 
 关键特点:
-1. custom_collate 返回 list (不 stack)
-2. GPU 增强在 DataModule.on_after_batch_transfer() 中逐样本处理
-3. 增强配置: Flip×3 + Rotate90(xy) + RandRotated(±30°) + ShiftIntensity + GaussianNoise
+1. 增强在 DataLoader worker (CPU) 中执行，提升吞吐
+2. Lightning transfer_batch_to_device 只做 H2D
+3. 增强配置: Flip×3 + RandRotated(±30°) + ShiftIntensity + GaussianNoise
 """
 
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 import numpy as np
-import time
 import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -28,9 +27,11 @@ class VesuviusDataset(Dataset):
         self,
         image_paths: List[str],
         label_paths: List[str],
+        transforms: Optional[MT.Compose] = None,
     ):
         self.image_paths = image_paths
         self.label_paths = label_paths
+        self.transforms = transforms
 
     def __len__(self) -> int:
         return len(self.image_paths)
@@ -43,12 +44,13 @@ class VesuviusDataset(Dataset):
         image_t = torch.from_numpy(image).half()
         label_t = torch.from_numpy(label).to(torch.uint8)
 
+        if self.transforms is not None:
+            data = {"image": image_t.float(), "label": label_t}
+            data = self.transforms(data)
+            image_t = data["image"].half()
+            label_t = data["label"].to(torch.uint8)
+
         return image_t, label_t, frag_id
-
-
-def custom_collate(batch):
-    """返回 list 而不是 stack，让 on_after_batch_transfer 处理"""
-    return batch
 
 
 def split_sequential(data_dir: str, val_ratio: float = 0.2):
@@ -88,26 +90,30 @@ def split_sequential(data_dir: str, val_ratio: float = 0.2):
 
 
 class VesuviusDataModule(pl.LightningDataModule):
-    """DataModule with GPU augmentation"""
+    """DataModule with DataLoader-worker augmentation"""
 
     def __init__(
         self,
         data_dir: str,
         batch_size: int = 1,
         num_workers: int = 8,
+        prefetch_factor: int = 2,
         val_ratio: float = 0.2,
         profile_timing: bool = False,
         profile_sync_cuda: bool = True,
+        use_channels_last_3d: bool = False,
     ):
         super().__init__()
         self.data_dir = data_dir
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.prefetch_factor = prefetch_factor
         self.val_ratio = val_ratio
         self.train_transforms = self._get_train_transforms()
-        self.val_transforms = MT.Compose([])
+        self.val_transforms = None
         self.profile_timing = profile_timing
         self.profile_sync_cuda = profile_sync_cuda
+        self.use_channels_last_3d = use_channels_last_3d
         self._last_aug_time = 0.0
 
     def _get_train_transforms(self):
@@ -144,8 +150,10 @@ class VesuviusDataModule(pl.LightningDataModule):
         train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
             self.data_dir, val_ratio=self.val_ratio
         )
-        self.train_dataset = VesuviusDataset(train_imgs, train_lbls)
-        self.val_dataset = VesuviusDataset(val_imgs, val_lbls)
+        self.train_dataset = VesuviusDataset(
+            train_imgs, train_lbls, transforms=self.train_transforms
+        )
+        self.val_dataset = VesuviusDataset(val_imgs, val_lbls, transforms=self.val_transforms)
 
     def train_dataloader(self):
         return DataLoader(
@@ -153,10 +161,9 @@ class VesuviusDataModule(pl.LightningDataModule):
             batch_size=self.batch_size,
             shuffle=True,
             num_workers=self.num_workers,
-            collate_fn=custom_collate,
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
-            prefetch_factor=4 if self.num_workers > 0 else None,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
             drop_last=True,
         )
 
@@ -166,45 +173,26 @@ class VesuviusDataModule(pl.LightningDataModule):
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
-            collate_fn=custom_collate,
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
-            prefetch_factor=4 if self.num_workers > 0 else None,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
         )
 
-    def on_after_batch_transfer(self, batch, dataloader_idx):
-        if not isinstance(batch, list):
-            return batch
-
-        device = self.trainer.strategy.root_device
-        transforms = (
-            self.train_transforms if self.trainer.training else self.val_transforms
-        )
-
-        images = torch.stack([x for x, y, fid in batch]).to(device, non_blocking=True)
-        labels = torch.stack([y for x, y, fid in batch]).to(device, non_blocking=True)
-        frag_ids = [fid for x, y, fid in batch]
-
-        timing_aug = self.profile_timing and self.trainer.training
-        if timing_aug and self.profile_sync_cuda and torch.cuda.is_available():
-            torch.cuda.synchronize()
-        t_aug_start = time.perf_counter() if timing_aug else None
-
-        x_list, y_list = [], []
-        for i in range(len(frag_ids)):
-            data = {"image": images[i], "label": labels[i]}
-            data = transforms(data)
-            x_list.append(data["image"])
-            y_list.append(data["label"])
-
-        if timing_aug:
-            if self.profile_sync_cuda and torch.cuda.is_available():
-                torch.cuda.synchronize()
-            self._last_aug_time = time.perf_counter() - t_aug_start
+    def transfer_batch_to_device(self, batch, device, dataloader_idx):
+        images, labels, frag_ids = batch
+        if self.use_channels_last_3d:
+            images = images.to(
+                device,
+                non_blocking=True,
+                dtype=torch.float32,
+                memory_format=torch.channels_last_3d,
+            )
         else:
-            self._last_aug_time = 0.0
+            images = images.to(device, non_blocking=True, dtype=torch.float32)
 
-        return torch.stack(x_list), torch.stack(y_list).long(), frag_ids
+        labels = labels.to(device, non_blocking=True, dtype=torch.long)
+        self._last_aug_time = 0.0
+        return images, labels, frag_ids
 
 
 if __name__ == "__main__":

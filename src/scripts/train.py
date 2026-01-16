@@ -78,7 +78,11 @@ SCRIPT_DIR = Path(__file__).parent
 DATA_DIR = str(
     SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest"
 )  # 160³ nearest 数据
-NUM_WORKERS = 2
+
+# 吞吐优化 (对齐 patch/train_patch.py)
+NUM_WORKERS = 10
+PREFETCH_FACTOR = 2
+USE_CHANNELS_LAST_3D = True
 
 # 单机 8 卡
 NUM_DEVICES = 8
@@ -114,6 +118,8 @@ class VesuviusModule(pl.LightningModule):
             out_channels=2,
             init_filters=INIT_FILTERS,
         )
+        if USE_CHANNELS_LAST_3D:
+            self.model = self.model.to(memory_format=torch.channels_last_3d)
 
         self.loss_fn = AsymmetricUnifiedFocalLossIgnore(
             ignore_index=2,
@@ -455,9 +461,11 @@ def main():
         data_dir=DATA_DIR,
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
+        prefetch_factor=PREFETCH_FACTOR,
         val_ratio=VAL_RATIO,
         profile_timing=ENABLE_PROFILING,
         profile_sync_cuda=PROFILE_SYNC_CUDA,
+        use_channels_last_3d=USE_CHANNELS_LAST_3D,
     )
     dm.setup()
 
@@ -538,8 +546,8 @@ def main():
         strategy="auto"
         if NUM_DEVICES == 1
         else DDPStrategy(
-            find_unused_parameters=True,
-            static_graph=False,  # 禁用 static_graph 以兼容自定义 autograd
+            find_unused_parameters=False,
+            static_graph=True,
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
