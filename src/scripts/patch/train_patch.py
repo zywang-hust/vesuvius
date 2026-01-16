@@ -433,8 +433,17 @@ class PatchDataModule(pl.LightningDataModule):
                 rng = np.random.RandomState(KFOLD_SEED)
                 rng.shuffle(all_vol_ids)
 
-            folds = np.array_split(all_vol_ids, NUM_FOLDS)
-            self.val_vol_ids = list(folds[FOLD_INDEX])
+            # 避免 numpy.str_ 造成 dict key lookup 不一致，这里用纯 Python 切分
+            fold_sizes = [len(all_vol_ids) // NUM_FOLDS] * NUM_FOLDS
+            for i in range(len(all_vol_ids) % NUM_FOLDS):
+                fold_sizes[i] += 1
+            folds = []
+            start = 0
+            for sz in fold_sizes:
+                folds.append(all_vol_ids[start : start + sz])
+                start += sz
+
+            self.val_vol_ids = folds[FOLD_INDEX]
             self.train_vol_ids = [
                 vid
                 for fold_i, fold_ids in enumerate(folds)
