@@ -14,11 +14,10 @@ import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 from datetime import datetime
-import json
-import time
+from pathlib import Path
+import sys
 
 import torch
-import torch.nn as nn
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import (
     ModelCheckpoint,
@@ -27,15 +26,12 @@ from pytorch_lightning.callbacks import (
 )
 from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.strategies import DDPStrategy
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
-
-from pathlib import Path
-
-import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent))  # Add src/ to path
 from core.models import build_model
+from core.lightning_module import VesuviusSegmentationModule
+from core.callbacks import StepProfiler
+from data.augmentations import get_train_transforms, get_val_transforms
 from losses.dice_focal import DiceFocalLoss
 from data.dataset import VesuviusDataModule
 
@@ -43,17 +39,17 @@ from data.dataset import VesuviusDataModule
 # ==================== 硬编码配置 ====================
 MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 160  # 160³ 输入
-MAX_EPOCHS = 200
-LEARNING_RATE = 5e-4  # global batch=16*8=128
+MAX_EPOCHS = 12
+LEARNING_RATE = 5e-4  # 8卡大batch适当降低
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 10
+WARMUP_EPOCHS = 2  # 12 epoch 对应
 ACCUMULATE_GRAD_BATCHES = 1
-BATCH_SIZE = 16
+BATCH_SIZE = 8
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 40
+EARLY_STOP_PATIENCE = 5  # 12 epoch 对应
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
@@ -65,6 +61,7 @@ DS_WEIGHTS = [1.0, 0.5, 0.25]  # 各层权重
 FOCAL_GAMMA = 2.0
 FOCAL_ALPHA = 0.75  # 前景权重
 LABEL_SMOOTHING = 0.0  # 关闭 label smoothing
+IGNORE_LABEL = 2
 
 # 数据划分
 VAL_RATIO = 0.2
@@ -77,11 +74,7 @@ SCRIPT_DIR = Path(__file__).parent
 DATA_DIR = str(
     SCRIPT_DIR.parent.parent / "data" / "npy_160_nearest"
 )  # 160³ nearest 数据
-
-# 吞吐优化 (对齐 patch/train_patch.py)
-NUM_WORKERS = 10
-PREFETCH_FACTOR = 2
-USE_CHANNELS_LAST_3D = True
+NUM_WORKERS = 2
 
 # 单机 8 卡
 NUM_DEVICES = 8
@@ -93,399 +86,14 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 
 # Profiling（关闭）
 ENABLE_PROFILING = False
-PROFILE_TO_FILE = False  # 默认不落盘，直接控制台输出
 PROFILE_WARMUP_STEPS = 5
-PROFILE_STEPS = 200
-PROFILE_LOG_EVERY = 20
+PROFILE_STEPS = 50
+PROFILE_LOG_EVERY = 10
 PROFILE_DIR = "../logs/profile"
 PROFILE_SYNC_CUDA = True
 # ========================================================================
 
 
-# ==================== Model ====================
-class VesuviusModule(pl.LightningModule):
-    """Lightning Module - SegResNetDS with DiceFocalLoss"""
-
-    def __init__(
-        self, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS
-    ):
-        super().__init__()
-        self.save_hyperparameters()
-
-        self.model = build_model(
-            name=MODEL_NAME,
-            in_channels=1,
-            out_channels=2,
-            init_filters=INIT_FILTERS,
-        )
-        if USE_CHANNELS_LAST_3D:
-            self.model = self.model.to(memory_format=torch.channels_last_3d)
-
-        self.loss_fn = DiceFocalLoss(
-            ignore_index=2,
-            gamma=FOCAL_GAMMA,
-            alpha=FOCAL_ALPHA,
-            label_smoothing=LABEL_SMOOTHING,
-        )
-        self.ds_weights = DS_WEIGHTS
-
-    def forward(self, x):
-        return self.model(x)
-
-    def training_step(self, batch, batch_idx):
-        images, labels, frag_ids = batch
-        batch_size = images.shape[0]
-
-        outputs = self(images)
-
-        # Deep Supervision: 多尺度输出
-        if isinstance(outputs, list):
-            total_loss = 0.0
-            total_dice = 0.0
-            total_focal = 0.0
-            for i, logits in enumerate(outputs):
-                # 下采样labels到对应尺度
-                if i > 0:
-                    scale = 2**i
-                    labels_scaled = (
-                        torch.nn.functional.interpolate(
-                            labels.float().unsqueeze(1)
-                            if labels.dim() == 4
-                            else labels.float(),
-                            scale_factor=1 / scale,
-                            mode="nearest",
-                        )
-                        .long()
-                        .squeeze(1)
-                        if labels.dim() == 4
-                        else torch.nn.functional.interpolate(
-                            labels.float(), scale_factor=1 / scale, mode="nearest"
-                        ).long()
-                    )
-                else:
-                    labels_scaled = labels
-
-                loss_dict = self.loss_fn(logits, labels_scaled, return_dict=True)
-                total_loss += self.ds_weights[i] * loss_dict["loss"]
-                total_dice += self.ds_weights[i] * loss_dict["dice"]
-                total_focal += self.ds_weights[i] * loss_dict["focal"]
-
-            # 归一化
-            weight_sum = sum(self.ds_weights[: len(outputs)])
-            loss_val = total_loss / weight_sum
-            dice_val = total_dice / weight_sum
-            focal_val = total_focal / weight_sum
-        else:
-            loss_dict = self.loss_fn(outputs, labels, return_dict=True)
-            loss_val = loss_dict["loss"]
-            dice_val = loss_dict["dice"]
-            focal_val = loss_dict["focal"]
-
-        self.log(
-            "train/loss",
-            loss_val,
-            on_step=True,
-            on_epoch=True,
-            prog_bar=True,
-            sync_dist=False,
-            batch_size=batch_size,
-        )
-        self.log(
-            "train/dice_loss",
-            dice_val,
-            on_step=False,
-            on_epoch=True,
-            sync_dist=True,
-            batch_size=batch_size,
-        )
-        self.log(
-            "train/focal_loss",
-            focal_val,
-            on_step=False,
-            on_epoch=True,
-            sync_dist=True,
-            batch_size=batch_size,
-        )
-
-        return loss_val
-
-    def validation_step(self, batch, batch_idx):
-        images, labels, frag_ids = batch
-        batch_size = images.shape[0]
-
-        logits = self(images)
-        # 验证时只用全分辨率输出
-        if isinstance(logits, list):
-            logits = logits[0]
-
-        loss_dict = self.loss_fn(logits, labels, return_dict=True)
-        loss_val = loss_dict["loss"]
-
-        preds = torch.softmax(logits, dim=1)[:, 1:2]
-        mask = labels != 2
-
-        preds_bin = (preds > 0.5).float()
-        labels_bin = (labels == 1).float()
-
-        intersection = (preds_bin * labels_bin * mask.float()).sum()
-        union = ((preds_bin + labels_bin) * mask.float()).sum()
-        dice = (2.0 * intersection + 1e-6) / (union + 1e-6)
-
-        self.log(
-            "val/loss",
-            loss_val,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            sync_dist=True,
-            batch_size=batch_size,
-        )
-        self.log(
-            "val/dice_score",
-            dice,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            sync_dist=True,
-            batch_size=batch_size,
-        )
-
-        return {"val_loss": loss_val, "val_dice": dice}
-
-    def configure_optimizers(self):
-        optimizer = AdamW(
-            self.parameters(),
-            lr=self.hparams.lr,
-            weight_decay=self.hparams.weight_decay,
-        )
-
-        warmup_scheduler = LambdaLR(
-            optimizer, lr_lambda=lambda epoch: min(1.0, (epoch + 1) / WARMUP_EPOCHS)
-        )
-        cosine_scheduler = CosineAnnealingLR(
-            optimizer,
-            T_max=max(1, self.hparams.max_epochs - WARMUP_EPOCHS),
-            eta_min=5e-6,
-        )
-        scheduler = SequentialLR(
-            optimizer,
-            schedulers=[warmup_scheduler, cosine_scheduler],
-            milestones=[WARMUP_EPOCHS],
-        )
-
-        return {
-            "optimizer": optimizer,
-            "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"},
-        }
-
-
-# ==================== Profiling ====================
-class StepProfiler(pl.Callback):
-    """逐步 profiling（含数据等待/前向/反向/优化）"""
-
-    def __init__(
-        self,
-        enabled: bool,
-        to_file: bool,
-        warmup_steps: int,
-        max_steps: int,
-        log_every: int,
-        out_dir: str,
-        sync_cuda: bool = True,
-    ):
-        self.enabled = enabled
-        self.to_file = to_file
-        self.warmup_steps = warmup_steps
-        self.max_steps = max_steps
-        self.log_every = log_every
-        self.out_dir = Path(out_dir)
-        self.sync_cuda = sync_cuda
-
-        self._fh = None
-        self._last_batch_end = None
-        self._batch_start = None
-        self._forward_end = None
-        self._backward_end = None
-        self._opt_start = None
-        self._opt_end = None
-        self._seen = 0
-        self._profiled = 0
-
-    def _sync(self):
-        if self.sync_cuda and torch.cuda.is_available():
-            torch.cuda.synchronize()
-
-    def on_fit_start(self, trainer, pl_module):
-        if not self.enabled:
-            return
-        if self.to_file:
-            self.out_dir.mkdir(parents=True, exist_ok=True)
-            path = (
-                self.out_dir
-                / f"profile_rank0_{datetime.now().strftime('%m%d_%H%M%S')}.jsonl"
-            )
-            self._fh = open(path, "w", encoding="utf-8")
-        self._last_batch_end = time.perf_counter()
-
-    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
-        if not self.enabled:
-            return
-        self._sync()
-        now = time.perf_counter()
-        self._data_time = now - self._last_batch_end if self._last_batch_end else None
-        self._batch_start = now
-
-    def on_before_backward(self, trainer, pl_module, loss):
-        if not self.enabled:
-            return
-        self._sync()
-        self._forward_end = time.perf_counter()
-
-    def on_after_backward(self, trainer, pl_module):
-        if not self.enabled:
-            return
-        self._sync()
-        self._backward_end = time.perf_counter()
-
-    def on_before_optimizer_step(self, trainer, pl_module, optimizer):
-        if not self.enabled:
-            return
-        self._sync()
-        self._opt_start = time.perf_counter()
-
-    def on_after_optimizer_step(self, trainer, pl_module, optimizer):
-        if not self.enabled:
-            return
-        self._sync()
-        self._opt_end = time.perf_counter()
-
-    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
-        if not self.enabled:
-            return
-        self._sync()
-        end = time.perf_counter()
-        self._seen += 1
-
-        in_warmup = self._seen <= self.warmup_steps
-        if (not in_warmup) and (self._profiled < self.max_steps):
-            batch_time = end - self._batch_start if self._batch_start else None
-            fwd_time = (
-                (self._forward_end - self._batch_start)
-                if (self._forward_end and self._batch_start)
-                else None
-            )
-            bwd_time = (
-                (self._backward_end - self._forward_end)
-                if (self._backward_end and self._forward_end)
-                else None
-            )
-            opt_time = (
-                (self._opt_end - self._opt_start)
-                if (self._opt_end and self._opt_start)
-                else None
-            )
-            did_opt = opt_time is not None
-
-            mem_alloc = (
-                torch.cuda.memory_allocated() / (1024**2)
-                if torch.cuda.is_available()
-                else None
-            )
-            mem_reserved = (
-                torch.cuda.memory_reserved() / (1024**2)
-                if torch.cuda.is_available()
-                else None
-            )
-
-            aug_time = None
-            if trainer.datamodule is not None:
-                aug_time = getattr(trainer.datamodule, "_last_aug_time", None)
-            data_loading = None
-            if self._data_time is not None:
-                if aug_time is None:
-                    data_loading = self._data_time
-                else:
-                    data_loading = max(0.0, self._data_time - aug_time)
-
-            record = {
-                "epoch": trainer.current_epoch,
-                "batch_idx": batch_idx,
-                "global_step": trainer.global_step,
-                "data_time_s": self._data_time,
-                "data_loading_s": data_loading,
-                "aug_time_s": aug_time,
-                "h2d_time_s": getattr(trainer.datamodule, "_last_h2d_time", None)
-                if trainer.datamodule is not None
-                else None,
-                "fwd_time_s": fwd_time,
-                "bwd_time_s": bwd_time,
-                "opt_time_s": opt_time,
-                "batch_time_s": batch_time,
-                "optimizer_step": did_opt,
-                "mem_alloc_mb": mem_alloc,
-                "mem_reserved_mb": mem_reserved,
-            }
-            if self._fh is not None:
-                self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-                self._fh.flush()
-
-            self._profiled += 1
-            if (
-                trainer.is_global_zero
-                and self.log_every > 0
-                and (self._profiled == 1 or batch_idx % self.log_every == 0)
-            ):
-                wait_s = self._data_time if self._data_time is not None else -1.0
-                h2d_s = record["h2d_time_s"]
-                batch_s = batch_time if batch_time is not None else -1.0
-
-                fwd_s = record["fwd_time_s"] if record["fwd_time_s"] is not None else -1.0
-                bwd_s = record["bwd_time_s"] if record["bwd_time_s"] is not None else -1.0
-                opt_s = record["opt_time_s"] if record["opt_time_s"] is not None else -1.0
-
-                other_s = -1.0
-                if batch_time is not None and fwd_time is not None and bwd_time is not None:
-                    other_s = batch_time - fwd_time - bwd_time - (opt_time or 0.0)
-
-                total_s = 0.0
-                if wait_s is not None and wait_s > 0:
-                    total_s += wait_s
-                if batch_s is not None and batch_s > 0:
-                    total_s += batch_s
-                step_per_s = (1.0 / total_s) if total_s > 0 else -1.0
-
-                mem = ""
-                if mem_alloc is not None and mem_reserved is not None:
-                    mem = f" mem={mem_alloc:.0f}/{mem_reserved:.0f}MB"
-
-                h2d_str = "-"
-                if h2d_s is not None:
-                    h2d_str = f"{h2d_s:.3f}s"
-
-                opt_str = "-" if opt_time is None else f"{opt_time:.3f}s"
-                other_str = "-" if other_s < 0 else f"{other_s:.3f}s"
-                print(
-                    f"[profile] step={batch_idx} wait={wait_s:.3f}s h2d={h2d_str} "
-                    f"fwd={fwd_s:.3f}s bwd={bwd_s:.3f}s opt={opt_str} other={other_str} "
-                    f"batch={batch_s:.3f}s step/s={step_per_s:.2f}{mem}"
-                )
-
-        if self._seen == self.warmup_steps:
-            self._start_time = end
-
-        self._last_batch_end = end
-        self._forward_end = None
-        self._backward_end = None
-        self._opt_start = None
-        self._opt_end = None
-
-    def on_fit_end(self, trainer, pl_module):
-        if self._fh:
-            self._fh.close()
-            self._fh = None
-
-
-# ==================== Main ====================
 def main():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     is_rank0 = local_rank == 0
@@ -497,20 +105,46 @@ def main():
         )
         return
 
+    # DataModule (使用统一增强配置)
     dm = VesuviusDataModule(
         data_dir=DATA_DIR,
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
-        prefetch_factor=PREFETCH_FACTOR,
         val_ratio=VAL_RATIO,
         profile_timing=ENABLE_PROFILING,
         profile_sync_cuda=PROFILE_SYNC_CUDA,
-        use_channels_last_3d=USE_CHANNELS_LAST_3D,
     )
+    # 覆盖增强配置 (使用统一的 augmentations.py)
+    dm.train_transforms = get_train_transforms(mode='full')
+    dm.val_transforms = get_val_transforms()
     dm.setup()
 
-    model = VesuviusModule(
-        lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY, max_epochs=MAX_EPOCHS
+    # Model
+    model_net = build_model(
+        name=MODEL_NAME,
+        in_channels=1,
+        out_channels=2,
+        init_filters=INIT_FILTERS,
+    )
+
+    loss_fn = DiceFocalLoss(
+        ignore_index=IGNORE_LABEL,
+        gamma=FOCAL_GAMMA,
+        alpha=FOCAL_ALPHA,
+        label_smoothing=LABEL_SMOOTHING,
+    )
+
+    # Lightning Module (统一)
+    model = VesuviusSegmentationModule(
+        model=model_net,
+        loss_fn=loss_fn,
+        ds_weights=DS_WEIGHTS,
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY,
+        max_epochs=MAX_EPOCHS,
+        warmup_epochs=WARMUP_EPOCHS,
+        eta_min=5e-6,
+        ignore_label=IGNORE_LABEL,
     )
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
@@ -542,9 +176,11 @@ def main():
     callbacks = [checkpoint_callback, early_stop]
     if is_rank0:
         callbacks.append(lr_monitor)
+
+    # 使用统一的 StepProfiler
     profile_cb = StepProfiler(
         enabled=ENABLE_PROFILING and is_rank0,
-        to_file=PROFILE_TO_FILE,
+        mode='file',
         warmup_steps=PROFILE_WARMUP_STEPS,
         max_steps=PROFILE_STEPS,
         log_every=PROFILE_LOG_EVERY,
@@ -563,20 +199,20 @@ def main():
             offline=False,
         )
 
-        hparams = {
-            "model": "SegResNetDS",
-            "input_size": MODEL_INPUT_SIZE,
-            "batch_size": BATCH_SIZE,
-            "accumulate": ACCUMULATE_GRAD_BATCHES,
-            "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
-            "lr": LEARNING_RATE,
-            "precision": PRECISION,
-            "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})",
-            "init_filters": INIT_FILTERS,
-            "ds_depth": DS_DEPTH,
-            "ds_weights": DS_WEIGHTS,
-            "label_smoothing": LABEL_SMOOTHING,
-        }
+    hparams = {
+        "model": "SegResNetDS",
+        "input_size": MODEL_INPUT_SIZE,
+        "batch_size": BATCH_SIZE,
+        "accumulate": ACCUMULATE_GRAD_BATCHES,
+        "effective_batch": BATCH_SIZE * ACCUMULATE_GRAD_BATCHES,
+        "lr": LEARNING_RATE,
+        "precision": PRECISION,
+        "loss": f"DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA}, ls={LABEL_SMOOTHING})",
+        "init_filters": INIT_FILTERS,
+        "ds_depth": DS_DEPTH,
+        "ds_weights": DS_WEIGHTS,
+        "label_smoothing": LABEL_SMOOTHING,
+    }
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
 
@@ -588,8 +224,8 @@ def main():
         strategy="auto"
         if NUM_DEVICES == 1
         else DDPStrategy(
-            find_unused_parameters=False,
-            static_graph=True,
+            find_unused_parameters=True,
+            static_graph=False,  # 禁用 static_graph 以兼容自定义 autograd
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
