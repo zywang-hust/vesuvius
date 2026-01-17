@@ -31,7 +31,7 @@ Success could unlock works of philosophy, poetry, and history that haven't been 
 # Training (两种方式)
 cd src/scripts
 python train.py --name my_experiment --offline    # 160³ 全图训练 (8卡 DDP)
-python patch/train_patch.py                        # Patch 训练 (nnUNet 风格)
+python train_patch.py                              # Patch 训练 (nnUNet 风格)
 
 # Debug mode (2 batches for quick testing)
 python train.py --debug
@@ -39,12 +39,12 @@ python train.py --debug
 # Evaluation on validation set with full metrics
 python evaluate.py
 
-# Post-process parameter search (rm_small, opening)
-python postprocess_eval.py
+# Post-process comparison (hysteresis vs meijering)
+python evaluate_postprocess.py
 
 # Inference for submission (两种方式)
 python inference.py              # 全图推理 (下采样到 160³)
-python patch/inference_patch.py  # 滑窗推理 (原始分辨率, 160³ patch)
+python inference_patch.py        # 滑窗推理 (原始分辨率, 192³ patch)
 
 # Data preprocessing (resize + distance maps)
 cd src
@@ -60,24 +60,33 @@ cd metrics/topological-metrics-kaggle && pip install -e .
 src/
 ├── scripts/
 │   ├── train.py              # 160³ 全图训练 (Lightning)
-│   ├── evaluate.py           # 验证集评估 (TopoScore, SurfaceDice, VOI)
+│   ├── train_patch.py        # Patch 训练 (nnUNet 风格, 原始分辨率)
 │   ├── inference.py          # 全图推理 (下采样 + TTA)
-│   ├── postprocess_eval.py   # 后处理参数搜索
-│   ├── patch/                # Patch-based 训练/推理
-│   │   ├── train_patch.py    # Patch 训练 (nnUNet 风格, 原始分辨率)
-│   │   └── inference_patch.py # 滑窗推理 (160³ patch, 50% overlap, 高斯加权)
-│   └── export/               # 导出工具
-│       ├── export_patch_pred.py
-│       └── export_predictions_for_3d_view.py
+│   ├── inference_patch.py    # 滑窗推理 (192³ patch, 50% overlap, 高斯加权)
+│   ├── evaluate.py           # 验证集评估 (TopoScore, SurfaceDice, VOI)
+│   ├── evaluate_postprocess.py  # 后处理方法对比评估
+│   ├── export_3d_view.py     # 导出 3D 可视化数据
+│   └── ssl/                  # 自监督学习 (实验性)
 ├── core/
 │   ├── models.py             # Model factory: SegResNet, SegResNetDS, UNet, SwinUNETR, MedNeXt
-│   └── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
+│   ├── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
+│   ├── lightning_module.py   # PyTorch Lightning Module
+│   └── callbacks.py          # Lightning Callbacks
 ├── data/
-│   ├── dataset.py            # Dataset, DataModule, GPU augmentation (on_after_batch_transfer)
-│   └── preprocess.py         # Volume resizing + distance map computation
-└── losses/
-    ├── combined.py           # TverskyLoss (α=0.5, β=0.5) + DiceCELoss
-    └── dice_focal.py         # DiceFocalLoss (当前使用)
+│   ├── dataset.py            # Dataset, DataModule, GPU augmentation
+│   ├── patch_dataset.py      # Patch Dataset (nnUNet 风格采样)
+│   ├── patch_datamodule.py   # Patch DataModule
+│   ├── augmentations.py      # GPU 增强配置
+│   ├── preprocess.py         # Volume resizing (160³)
+│   └── preprocess_fullres.py # 全分辨率预处理 (320³)
+├── losses/
+│   └── dice_focal.py         # DiceFocalLoss (当前使用)
+└── postprocess/
+    └── sheetness.py          # Frangi Sheetness 滤波器
+
+experiments/                   # 实验性代码 (不在生产流程中)
+├── marching_ants/            # 拓扑后处理 (Dijkstra 分离)
+└── export_patch_pred.py      # Patch 预测导出
 ```
 
 **Single-file philosophy**: Each module is self-contained (<400 lines). Clear separation of concerns makes debugging and modifications straightforward.
@@ -446,16 +455,20 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 | File | Responsibility |
 |------|-----------------|
 | `scripts/train.py` | 160³ 全图训练 (Lightning) |
-| `scripts/patch/train_patch.py` | Patch 训练 (nnUNet 风格) |
+| `scripts/train_patch.py` | Patch 训练 (nnUNet 风格) |
 | `scripts/inference.py` | 全图推理 (下采样 + TTA) |
-| `scripts/patch/inference_patch.py` | 滑窗推理 (160³ patch, 高斯加权) |
+| `scripts/inference_patch.py` | 滑窗推理 (192³ patch, 高斯加权) |
 | `scripts/evaluate.py` | 验证集评估 (TopoScore, SurfaceDice, VOI) |
-| `scripts/postprocess_eval.py` | 后处理参数搜索 |
-| `scripts/export/` | 导出工具 (3D 视图, patch 预测) |
+| `scripts/evaluate_postprocess.py` | 后处理方法对比评估 |
+| `scripts/export_3d_view.py` | 导出 3D 可视化数据 |
 | `core/models.py` | Model factory (SegResNetDS, SegResNet, UNet, SwinUNETR, MedNeXt) |
+| `core/lightning_module.py` | PyTorch Lightning Module |
+| `core/callbacks.py` | Lightning Callbacks |
 | `data/dataset.py` | Dataset, DataModule, GPU augmentation pipeline |
+| `data/patch_dataset.py` | Patch Dataset (nnUNet 风格采样) |
+| `data/patch_datamodule.py` | Patch DataModule |
+| `data/augmentations.py` | GPU 增强配置 |
 | `losses/dice_focal.py` | DiceFocalLoss (当前使用) |
-| `losses/combined.py` | TverskyLoss + DiceCELoss (备用) |
 | `core/metrics.py` | Parallel Dice/Surface Dice computation (EDT) |
 | `data/preprocess.py` | Volume resizing, distance map computation |
 

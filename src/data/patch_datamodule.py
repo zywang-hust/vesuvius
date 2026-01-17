@@ -17,7 +17,7 @@ import torch
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader
 
-from patch_dataset import PatchDataset
+from data.patch_dataset import PatchDataset
 
 
 # 常量配置 (从外部传入，这里仅供参考)

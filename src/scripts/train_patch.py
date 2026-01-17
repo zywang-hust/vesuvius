@@ -36,7 +36,7 @@ from core.lightning_module import VesuviusSegmentationModule
 from core.callbacks import StepProfiler
 from data.augmentations import get_train_transforms, get_val_transforms
 from losses.dice_focal import DiceFocalLoss
-from patch_datamodule import PatchDataModule
+from data.patch_datamodule import PatchDataModule
 
 
 # ==================== 硬编码配置 ====================

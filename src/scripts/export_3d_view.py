@@ -7,12 +7,12 @@
 """
 
 import sys
-sys.path.insert(0, "/root/lanyun-tmp/kaggle/src")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np
 import torch
 import tifffile
-from pathlib import Path
 from scipy.ndimage import zoom, label, binary_closing, generate_binary_structure
 import zipfile
 import shutil

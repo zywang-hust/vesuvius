@@ -24,7 +24,7 @@ from scipy import ndimage
 from scipy.ndimage import generate_binary_structure
 from skimage.filters import meijering
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from topometrics import TopoScore, compute_voi_metrics
 from core.metrics import compute_surface_dice_fast, compute_dice
@@ -34,8 +34,8 @@ from monai.networks.nets import SegResNetDS
 # ==================== 配置 ====================
 CHECKPOINT = "epoch_180_dice_0.5895.ckpt"
 
-DATA_DIR = Path(__file__).parent / "../../../data/npy_fullres"
-OUTPUT_DIR = Path(__file__).parent / "../../../outputs/postprocess_compare"
+DATA_DIR = Path(__file__).parent / "../../data/npy_fullres"
+OUTPUT_DIR = Path(__file__).parent / "../../outputs/postprocess_compare"
 PROB_CACHE_DIR = OUTPUT_DIR / "prob_cache"
 
 # 滑窗推理配置 (对齐 inference_patch.py)
