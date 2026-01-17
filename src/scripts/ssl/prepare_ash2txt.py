@@ -1,53 +1,49 @@
 """
-ash2txt 数据下载与预处理
-1. 下载 imagesTr + labelsTr
-2. 转换格式：统一命名，合并到 Kaggle 数据结构
-3. 生成合并的 train.csv
+ash2txt 数据下载与合并到 raw/
+- 下载 imagesTr + labelsTr 到 ash2txt/
+- 符号链接到 raw/train_images/ 和 raw/train_labels/
+- 更新 raw/train.csv
+- 现有 preprocess.py 等脚本零修改
 """
 
 import re
-import shutil
 import subprocess
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 import tifffile
 from tqdm import tqdm
 
 # ==================== 配置 ====================
-# 执行步骤: "download", "convert", "verify", "all"
+# 执行步骤: "download", "merge", "verify", "all"
 STEP = "all"
 
 BASE_URL = "https://dl.ash2txt.org/datasets/seg-derived-recto-surfaces"
 
 # 数据根目录: vesuvius/data/
-DATA_DIR = Path(__file__).resolve().parents[3] / "data"  # vesuvius/data/
+DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 
-# ash2txt 目录
+# ash2txt 下载目录
 ASH2TXT_DIR = DATA_DIR / "ash2txt"
 ASH2TXT_IMAGES = ASH2TXT_DIR / "imagesTr"
 ASH2TXT_LABELS = ASH2TXT_DIR / "labelsTr"
 
-# Kaggle 数据目录 (原 raw/)
-KAGGLE_DIR = DATA_DIR / "raw"
+# 目标目录 (现有 Kaggle 数据)
+RAW_DIR = DATA_DIR / "raw"
+RAW_IMAGES = RAW_DIR / "train_images"
+RAW_LABELS = RAW_DIR / "train_labels"
+RAW_CSV = RAW_DIR / "train.csv"
 
-# 合并后的输出目录
-OUTPUT_DIR = DATA_DIR / "combined"
-OUTPUT_IMAGES = OUTPUT_DIR / "train_images"
-OUTPUT_LABELS = OUTPUT_DIR / "train_labels"
+# 备份原始 CSV
+RAW_CSV_BACKUP = RAW_DIR / "train_kaggle_only.csv"
 
 # ID 分配：ash2txt 从 2_000_000_001 起
 ASH2TXT_ID_START = 2_000_000_001
-
-# 并行数
-N_WORKERS = 8
 # =============================================
 
 
 def parse_ash2txt_name(filename: str) -> dict:
-    """解析 ash2txt 文件名"""
-    # s1_z5760_y2112_x3456.tif 或 s1_z5760_y2112_x3456_0000.tif
+    """解析 ash2txt 文件名: s1_z5760_y2112_x3456.tif"""
     match = re.match(r's(\d+)_z(\d+)_y(\d+)_x(\d+)(?:_0000)?\.tif', filename)
     if match:
         return {
@@ -59,133 +55,111 @@ def parse_ash2txt_name(filename: str) -> dict:
     return None
 
 
+def get_file_list(subdir: str) -> list:
+    """从网页获取文件列表"""
+    import urllib.request
+    url = f"{BASE_URL}/{subdir}/"
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        html = resp.read().decode()
+
+    if subdir == "imagesTr":
+        pattern = r's\d+_z\d+_y\d+_x\d+_0000\.tif'
+    else:
+        pattern = r's\d+_z\d+_y\d+_x\d+\.tif'
+
+    files = sorted(set(re.findall(pattern, html)))
+    return files
+
+
 def step_download():
-    """Step 1: 下载 ash2txt imagesTr"""
+    """下载 ash2txt imagesTr 和 labelsTr"""
     print("=" * 60)
-    print("Step 1: 下载 ash2txt imagesTr")
-    print("=" * 60)
-
-    # 创建目录
-    ASH2TXT_IMAGES.mkdir(parents=True, exist_ok=True)
-
-    # 读取文件列表 (从之前保存的)
-    files_list = Path("/tmp/imagesTr_files.txt")
-    if not files_list.exists():
-        print("获取文件列表...")
-        import urllib.request
-        url = f"{BASE_URL}/imagesTr/"
-        with urllib.request.urlopen(url, timeout=30) as resp:
-            html = resp.read().decode()
-
-        # 提取文件名
-        files = re.findall(r's\d+_z\d+_y\d+_x\d+_0000\.tif', html)
-        files = sorted(set(files))
-
-        with open(files_list, 'w') as f:
-            f.write('\n'.join(files))
-        print(f"找到 {len(files)} 个文件")
-
-    with open(files_list) as f:
-        files = [line.strip() for line in f if line.strip()]
-
-    print(f"待下载: {len(files)} 个文件")
-
-    # 检查已下载
-    existing = set(f.name for f in ASH2TXT_IMAGES.glob("*.tif"))
-    to_download = [f for f in files if f not in existing]
-    print(f"已存在: {len(existing)}, 需下载: {len(to_download)}")
-
-    if not to_download:
-        print("全部已下载!")
-        return
-
-    # 生成 URL 列表
-    url_file = ASH2TXT_DIR / "download_urls.txt"
-    with open(url_file, 'w') as f:
-        for filename in to_download:
-            url = f"{BASE_URL}/imagesTr/{filename}"
-            out = ASH2TXT_IMAGES / filename
-            f.write(f"{url}\n  out={filename}\n")
-
-    print(f"\nURL 列表: {url_file}")
-    print(f"下载目录: {ASH2TXT_IMAGES}")
-
-    # 调用 aria2c
-    cmd = [
-        "aria2c",
-        "-i", str(url_file),
-        "-d", str(ASH2TXT_IMAGES),
-        "-x", "8",
-        "-s", "8",
-        "-j", "8",
-        "-k", "1M",
-        "--continue=true",
-        "--max-tries=5",
-        "--retry-wait=3",
-        "--console-log-level=notice",
-    ]
-
-    print(f"\n执行: {' '.join(cmd)}")
-    subprocess.run(cmd)
-
-
-def step_convert():
-    """Step 2: 转换格式，合并数据"""
-    print("=" * 60)
-    print("Step 2: 转换格式，合并数据")
+    print("Step 1: 下载 ash2txt 数据")
     print("=" * 60)
 
-    # 创建输出目录
-    OUTPUT_IMAGES.mkdir(parents=True, exist_ok=True)
-    OUTPUT_LABELS.mkdir(parents=True, exist_ok=True)
+    for subdir, target_dir in [("imagesTr", ASH2TXT_IMAGES), ("labelsTr", ASH2TXT_LABELS)]:
+        print(f"\n[{subdir}]")
+        target_dir.mkdir(parents=True, exist_ok=True)
 
-    # === 处理 Kaggle 数据 ===
-    print("\n[1/3] 复制 Kaggle 数据...")
-    kaggle_csv = KAGGLE_DIR / "train.csv"
-    kaggle_df = pd.read_csv(kaggle_csv)
+        # 获取文件列表
+        cache_file = ASH2TXT_DIR / f"{subdir}_files.txt"
+        if cache_file.exists():
+            with open(cache_file) as f:
+                files = [l.strip() for l in f if l.strip()]
+        else:
+            print("  获取文件列表...")
+            files = get_file_list(subdir)
+            with open(cache_file, 'w') as f:
+                f.write('\n'.join(files))
 
-    kaggle_records = []
-    for _, row in tqdm(kaggle_df.iterrows(), total=len(kaggle_df), desc="Kaggle"):
-        vol_id = row['id']
-        scroll_id = row['scroll_id']
+        print(f"  总文件数: {len(files)}")
 
-        src_img = KAGGLE_DIR / "train_images" / f"{vol_id}.tif"
-        src_lbl = KAGGLE_DIR / "train_labels" / f"{vol_id}.tif"
-        dst_img = OUTPUT_IMAGES / f"{vol_id}.tif"
-        dst_lbl = OUTPUT_LABELS / f"{vol_id}.tif"
+        # 检查已下载
+        existing = set(f.name for f in target_dir.glob("*.tif"))
+        to_download = [f for f in files if f not in existing]
+        print(f"  已存在: {len(existing)}, 需下载: {len(to_download)}")
 
-        # 创建符号链接 (节省空间)
-        if not dst_img.exists() and src_img.exists():
-            dst_img.symlink_to(src_img.resolve())
-        if not dst_lbl.exists() and src_lbl.exists():
-            dst_lbl.symlink_to(src_lbl.resolve())
+        if not to_download:
+            print("  全部已下载!")
+            continue
 
-        kaggle_records.append({
-            'id': vol_id,
-            'scroll_id': scroll_id,
-            'source': 'kaggle',
-            'original_name': f"{vol_id}.tif",
-        })
+        # 生成 URL 列表
+        url_file = ASH2TXT_DIR / f"{subdir}_urls.txt"
+        with open(url_file, 'w') as f:
+            for filename in to_download:
+                url = f"{BASE_URL}/{subdir}/{filename}"
+                f.write(f"{url}\n  out={filename}\n")
 
-    print(f"  Kaggle: {len(kaggle_records)} 个样本")
+        # aria2c 下载
+        cmd = [
+            "aria2c",
+            "-i", str(url_file),
+            "-d", str(target_dir),
+            "-x", "8", "-s", "8", "-j", "8",
+            "-k", "1M",
+            "--continue=true",
+            "--max-tries=5",
+            "--retry-wait=3",
+            "--console-log-level=warn",
+        ]
+        print(f"  下载中...")
+        subprocess.run(cmd)
 
-    # === 处理 ash2txt 数据 ===
-    print("\n[2/3] 转换 ash2txt 数据...")
 
-    # labelsTr 位置
-    ash_labels_dir = ASH2TXT_LABELS
+def step_merge():
+    """合并 ash2txt 到 raw/"""
+    print("=" * 60)
+    print("Step 2: 合并到 raw/")
+    print("=" * 60)
 
-    label_files = sorted(ash_labels_dir.glob("*.tif"))
-    print(f"  找到 {len(label_files)} 个 label 文件")
+    # 备份原始 CSV
+    if RAW_CSV.exists() and not RAW_CSV_BACKUP.exists():
+        print(f"  备份原始 CSV: {RAW_CSV_BACKUP.name}")
+        RAW_CSV_BACKUP.write_text(RAW_CSV.read_text())
 
-    ash_records = []
+    # 读取原始 Kaggle CSV
+    if RAW_CSV_BACKUP.exists():
+        kaggle_df = pd.read_csv(RAW_CSV_BACKUP)
+    else:
+        kaggle_df = pd.read_csv(RAW_CSV)
+
+    kaggle_ids = set(kaggle_df['id'].astype(str))
+    print(f"  Kaggle 样本: {len(kaggle_df)}")
+
+    # 扫描 ash2txt labels
+    label_files = sorted(ASH2TXT_LABELS.glob("*.tif"))
+    print(f"  ash2txt labels: {len(label_files)}")
+
+    # 创建符号链接和新记录
+    new_records = []
     new_id = ASH2TXT_ID_START
+    linked = 0
+    skipped = 0
 
-    for lbl_file in tqdm(label_files, desc="ash2txt"):
-        # 解析原始文件名
+    for lbl_file in tqdm(label_files, desc="  合并"):
         coords = parse_ash2txt_name(lbl_file.name)
         if not coords:
-            print(f"  跳过: {lbl_file.name}")
+            skipped += 1
             continue
 
         # 对应的 image 文件
@@ -193,96 +167,103 @@ def step_convert():
         img_file = ASH2TXT_IMAGES / img_name
 
         if not img_file.exists():
-            # 可能还没下载
+            skipped += 1
             continue
 
-        # 新文件名
-        dst_img = OUTPUT_IMAGES / f"{new_id}.tif"
-        dst_lbl = OUTPUT_LABELS / f"{new_id}.tif"
+        # 检查是否已存在
+        str_id = str(new_id)
+        if str_id in kaggle_ids:
+            new_id += 1
+            continue
 
-        # 创建符号链接
+        # 符号链接
+        dst_img = RAW_IMAGES / f"{new_id}.tif"
+        dst_lbl = RAW_LABELS / f"{new_id}.tif"
+
         if not dst_img.exists():
             dst_img.symlink_to(img_file.resolve())
         if not dst_lbl.exists():
             dst_lbl.symlink_to(lbl_file.resolve())
 
-        ash_records.append({
+        new_records.append({
             'id': new_id,
-            'scroll_id': coords['scroll'],  # 1, 4, 5
-            'source': 'ash2txt',
-            'original_name': lbl_file.name,
-            'z': coords['z'],
-            'y': coords['y'],
-            'x': coords['x'],
+            'scroll_id': coords['scroll'],
         })
 
+        linked += 1
         new_id += 1
 
-    print(f"  ash2txt: {len(ash_records)} 个样本")
+    print(f"  新增链接: {linked}, 跳过: {skipped}")
 
-    # === 生成合并的 CSV ===
-    print("\n[3/3] 生成合并的 train.csv...")
+    # 合并 CSV
+    if new_records:
+        new_df = pd.DataFrame(new_records)
+        merged_df = pd.concat([kaggle_df, new_df], ignore_index=True)
+        merged_df.to_csv(RAW_CSV, index=False)
+        print(f"  更新 train.csv: {len(merged_df)} 条 (原 {len(kaggle_df)})")
 
-    # 主 CSV: id, scroll_id (兼容现有代码)
-    all_records = kaggle_records + ash_records
-    main_df = pd.DataFrame(all_records)[['id', 'scroll_id']]
-    main_df.to_csv(OUTPUT_DIR / "train.csv", index=False)
+    # 保存详细映射
+    if new_records:
+        detail_records = []
+        new_id = ASH2TXT_ID_START
+        for lbl_file in label_files:
+            coords = parse_ash2txt_name(lbl_file.name)
+            if coords and (ASH2TXT_IMAGES / lbl_file.name.replace('.tif', '_0000.tif')).exists():
+                detail_records.append({
+                    'id': new_id,
+                    'scroll_id': coords['scroll'],
+                    'original_name': lbl_file.name,
+                    'z': coords['z'],
+                    'y': coords['y'],
+                    'x': coords['x'],
+                })
+                new_id += 1
 
-    # 详细 CSV: 包含所有元信息
-    detail_df = pd.DataFrame(all_records)
-    detail_df.to_csv(OUTPUT_DIR / "train_detail.csv", index=False)
-
-    print(f"\n合并完成!")
-    print(f"  总样本数: {len(all_records)}")
-    print(f"  - Kaggle: {len(kaggle_records)}")
-    print(f"  - ash2txt: {len(ash_records)}")
-    print(f"\n输出目录: {OUTPUT_DIR}")
-    print(f"  train.csv: {OUTPUT_DIR / 'train.csv'}")
-    print(f"  train_detail.csv: {OUTPUT_DIR / 'train_detail.csv'}")
+        detail_df = pd.DataFrame(detail_records)
+        detail_path = RAW_DIR / "train_ash2txt_mapping.csv"
+        detail_df.to_csv(detail_path, index=False)
+        print(f"  映射文件: {detail_path.name}")
 
 
 def step_verify():
-    """验证转换结果"""
+    """验证合并结果"""
     print("=" * 60)
-    print("验证转换结果")
+    print("Step 3: 验证")
     print("=" * 60)
 
-    csv_path = OUTPUT_DIR / "train.csv"
-    if not csv_path.exists():
-        print("train.csv 不存在，请先运行 convert")
-        return
+    df = pd.read_csv(RAW_CSV)
+    print(f"  总样本数: {len(df)}")
 
-    df = pd.read_csv(csv_path)
-    print(f"总样本数: {len(df)}")
+    # 按来源统计
+    kaggle_count = len(df[df['id'] < ASH2TXT_ID_START])
+    ash_count = len(df[df['id'] >= ASH2TXT_ID_START])
+    print(f"  - Kaggle: {kaggle_count}")
+    print(f"  - ash2txt: {ash_count}")
 
-    # 检查文件存在性
-    missing_img = 0
-    missing_lbl = 0
-
-    for _, row in tqdm(df.iterrows(), total=len(df), desc="验证"):
+    # 检查文件
+    missing = 0
+    for _, row in tqdm(df.iterrows(), total=len(df), desc="  检查文件"):
         vol_id = row['id']
-        if not (OUTPUT_IMAGES / f"{vol_id}.tif").exists():
-            missing_img += 1
-        if not (OUTPUT_LABELS / f"{vol_id}.tif").exists():
-            missing_lbl += 1
+        if not (RAW_IMAGES / f"{vol_id}.tif").exists():
+            missing += 1
+        if not (RAW_LABELS / f"{vol_id}.tif").exists():
+            missing += 1
 
-    print(f"\n缺失 image: {missing_img}")
-    print(f"缺失 label: {missing_lbl}")
-
-    if missing_img == 0 and missing_lbl == 0:
-        print("\n验证通过!")
+    if missing == 0:
+        print("  ✓ 验证通过!")
     else:
-        print("\n有缺失文件，请检查下载是否完成")
+        print(f"  ✗ 缺失文件: {missing}")
 
 
 if __name__ == "__main__":
-    if STEP == "download":
+    print(f"DATA_DIR: {DATA_DIR}")
+    print(f"ASH2TXT_DIR: {ASH2TXT_DIR}")
+    print(f"RAW_DIR: {RAW_DIR}")
+    print()
+
+    if STEP in ("download", "all"):
         step_download()
-    elif STEP == "convert":
-        step_convert()
-    elif STEP == "verify":
-        step_verify()
-    elif STEP == "all":
-        step_download()
-        step_convert()
+    if STEP in ("merge", "all"):
+        step_merge()
+    if STEP in ("verify", "all"):
         step_verify()
