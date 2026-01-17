@@ -45,7 +45,7 @@ DATA_DIR = "../../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (160, 160, 160)  # 160³ patch 训练
+PATCH_SIZE = (192, 192, 192)  # 192³ patch 训练
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
@@ -68,7 +68,7 @@ EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
 # 模型 (SegResNetDS)
-INIT_FILTERS = 48
+INIT_FILTERS = 32
 DS_DEPTH = 3
 DS_WEIGHTS = [1.0, 0.5, 0.25]
 
