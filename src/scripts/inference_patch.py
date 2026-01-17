@@ -59,7 +59,7 @@ if USE_KAGGLE:
     os.system("pip install -q monai tifffile")
 else:
     # Local debugging paths
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     DATA_DIR = Path("../data")
     OUTPUT_DIR = Path("../outputs/inference")
     TEST_DIR = DATA_DIR / "npy_fullres" / "images"

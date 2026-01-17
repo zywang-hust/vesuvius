@@ -436,7 +436,7 @@ RandGaussianNoised (σ=0.01, prob=0.3)
 - 双卡并行 (ThreadPoolExecutor)
 - 适用于: 快速推理，显存受限场景
 
-### 滑窗推理 (`patch/inference_patch.py`)
+### 滑窗推理 (`scripts/inference_patch.py`)
 - 原始分辨率滑窗 (160³ patch, 50% overlap)
 - 高斯加权融合
 - 2-flip TTA (原始 + flip x)
@@ -816,7 +816,6 @@ OUT_DIR = Path("/root/lanyun-tmp/kaggle/visualizations/xxx")
 │   └── npy_fullres/      # 全分辨率 NPY
 ├── logs/                 # 训练日志和 checkpoints
 ├── src/scripts/          # 所有脚本
-├── src/scripts/patch/    # Patch 训练/推理脚本
 ├── visualizations/       # 可视化输出
 └── export_*/             # 导出文件
 ```

@@ -26,6 +26,13 @@ import numpy as np
 import requests
 import numcodecs
 
+from rich.console import Console
+from rich.live import Live
+from rich.table import Table
+from rich.panel import Panel
+from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
+from rich import box
+
 # ==================== 配置 ====================
 
 # 123云盘凭证 (硬编码)
@@ -41,9 +48,9 @@ BLOCK_SIZE = 320              # 320³
 VALID_THRESHOLD = 0.1         # >10% 非空才上传
 
 # 流水线配置 (保守内存使用)
-N_DOWNLOADERS = 4             # 下载线程数
-N_UPLOADERS = 2               # 上传线程数
-QUEUE_MAX_SIZE = 20           # 队列最大容量 (~660 MB for 320³)
+N_DOWNLOADERS = 10            # 下载线程数
+N_UPLOADERS = 4               # 上传线程数 (不宜太多，避免 429)
+QUEUE_MAX_SIZE = 30           # 队列最大容量 (~1GB for 320³)
 
 # 网络配置
 DOWNLOAD_TIMEOUT = 120        # 下载超时 (320³ 需要更多时间)
@@ -698,75 +705,111 @@ class Pipeline:
             except Exception as e:
                 print(f"[Upload Worker] 异常: {e}")
 
+    def _make_progress_table(self, total_tasks: int, elapsed: float) -> Table:
+        """生成进度表格"""
+        # 计算速度和 ETA
+        uploaded = self.stats.uploaded
+        done = uploaded + self.stats.skipped_empty + self.stats.failed_upload
+
+        if elapsed > 0 and uploaded > 0:
+            speed = uploaded / elapsed
+            remaining = total_tasks - done
+            eta_sec = remaining / speed if speed > 0 else 0
+            eta_str = f"{eta_sec/60:.0f}m" if eta_sec < 3600 else f"{eta_sec/3600:.1f}h"
+        else:
+            speed = 0
+            eta_str = "--"
+
+        # 进度百分比
+        progress_pct = done / total_tasks * 100 if total_tasks > 0 else 0
+
+        # 队列状态
+        queue_size = self.queue.qsize()
+        queue_mb = queue_size * 33
+        queue_bar = "█" * (queue_size * 20 // QUEUE_MAX_SIZE) + "░" * (20 - queue_size * 20 // QUEUE_MAX_SIZE)
+
+        # 创建表格
+        table = Table(box=box.ROUNDED, show_header=False, padding=(0, 1))
+        table.add_column("Key", style="cyan", width=12)
+        table.add_column("Value", style="green", width=15)
+        table.add_column("Key", style="cyan", width=12)
+        table.add_column("Value", style="green", width=15)
+
+        table.add_row(
+            "📥 下载", f"{self.stats.downloaded}",
+            "📤 上传", f"{uploaded}",
+        )
+        table.add_row(
+            "⚡ 秒传", f"{self.stats.reuse_count}",
+            "⬚ 空块", f"{self.stats.skipped_empty}",
+        )
+        table.add_row(
+            "⏭ 跳过", f"{self.stats.skipped_exists}",
+            "❌ 失败", f"{self.stats.failed_download + self.stats.failed_upload}",
+        )
+        table.add_row("", "", "", "")
+        table.add_row(
+            "队列", f"{queue_bar}",
+            "", f"{queue_size}/{QUEUE_MAX_SIZE} ({queue_mb}MB)",
+        )
+        table.add_row(
+            "速度", f"{speed:.2f} blk/s",
+            "ETA", eta_str,
+        )
+        table.add_row(
+            "进度", f"{progress_pct:.1f}%",
+            "耗时", f"{elapsed/60:.1f}m",
+        )
+
+        return Panel(table, title=f"[bold]{self.volume}[/bold] ({done}/{total_tasks})", border_style="blue")
+
     def _progress_reporter(self, total_tasks: int):
-        """进度报告线程"""
+        """进度报告线程 (使用 rich)"""
+        console = Console()
         start_time = time.time()
 
-        while not self._stop_event.is_set():
-            elapsed = time.time() - start_time
-            done = self.stats.uploaded + self.stats.skipped_empty + self.stats.failed_upload
-
-            if done > 0:
-                speed = self.stats.uploaded / elapsed
-                eta = (total_tasks - done) / max(speed, 0.01)
-            else:
-                speed = 0
-                eta = 0
-
-            # 内存使用
-            queue_mb = self.queue.qsize() * 33  # 约 33MB/block
-
-            print(
-                f"\r[进度] 下载:{self.stats.downloaded} "
-                f"上传:{self.stats.uploaded} "
-                f"秒传:{self.stats.reuse_count} "
-                f"空:{self.stats.skipped_empty} "
-                f"跳过:{self.stats.skipped_exists} "
-                f"失败:{self.stats.failed_download + self.stats.failed_upload} "
-                f"| 队列:{self.queue.qsize()}/{QUEUE_MAX_SIZE} (~{queue_mb}MB) "
-                f"| {speed:.1f} blocks/s "
-                f"| ETA:{eta/60:.0f}min",
-                end="", flush=True
-            )
-
-            time.sleep(2)
-
-        print()  # 换行
+        with Live(console=console, refresh_per_second=2) as live:
+            while not self._stop_event.is_set():
+                elapsed = time.time() - start_time
+                table = self._make_progress_table(total_tasks, elapsed)
+                live.update(table)
+                time.sleep(0.5)
 
     def run(self):
         """运行流水线"""
-        print(f"\n{'='*60}")
-        print(f"Processing: {self.volume}")
-        print(f"{'='*60}")
+        console = Console()
+
+        console.print(Panel.fit(
+            f"[bold white]{self.volume}[/bold white]",
+            title="🚀 Processing",
+            border_style="cyan",
+        ))
 
         # 初始化
-        print("[1/4] 连接 zarr...")
-        self.reader = ZarrReader(self.url)
+        with console.status("[yellow]连接 zarr...[/yellow]"):
+            self.reader = ZarrReader(self.url)
         D, H, W = self.reader.shape
-        print(f"      Shape: {D} × {H} × {W}")
-        print(f"      Chunks: {self.reader.chunks}")
+        console.print(f"  📦 Shape: [green]{D} × {H} × {W}[/green]  Chunks: [green]{self.reader.chunks}[/green]")
 
         # 初始化上传客户端
-        print("[2/4] 验证 123云盘连接...")
-        self.uploader.ensure_token()  # 检查 token 有效性
-        print(f"      连接正常")
+        with console.status("[yellow]验证 123云盘...[/yellow]"):
+            self.uploader.ensure_token()
+        console.print(f"  ☁️  123云盘连接正常")
 
         # 生成任务
-        print("[3/4] 生成任务列表...")
-        tasks = self._generate_block_tasks()
+        with console.status("[yellow]生成任务列表...[/yellow]"):
+            tasks = self._generate_block_tasks()
         total_blocks = (D // BLOCK_SIZE) * (H // BLOCK_SIZE) * (W // BLOCK_SIZE)
-        print(f"      总 blocks: {total_blocks}")
-        print(f"      已完成: {self.stats.skipped_exists}")
-        print(f"      待处理: {len(tasks)}")
+        console.print(f"  📋 总 blocks: [blue]{total_blocks}[/blue]  已完成: [yellow]{self.stats.skipped_exists}[/yellow]  待处理: [green]{len(tasks)}[/green]")
 
         if not tasks:
-            print("      所有 blocks 已完成！")
+            console.print("[bold green]✓ 所有 blocks 已完成！[/bold green]")
             return
 
-        # 启动流水线
-        print(f"[4/4] 启动流水线 (下载:{N_DOWNLOADERS} 上传:{N_UPLOADERS} 队列:{QUEUE_MAX_SIZE})...")
+        console.print(f"  ⚙️  下载线程: [cyan]{N_DOWNLOADERS}[/cyan]  上传线程: [cyan]{N_UPLOADERS}[/cyan]  队列: [cyan]{QUEUE_MAX_SIZE}[/cyan]")
+        console.print()
 
-        # 共享任务索引 (用简单类代替 threading.local)
+        # 共享任务索引
         class TaskIndex:
             def __init__(self):
                 self.idx = 0
@@ -808,19 +851,82 @@ class Pipeline:
         self.checkpoint.save(force=True)
 
         # 打印统计
-        print(f"\n{'='*60}")
-        print(f"完成: {self.volume}")
-        print(f"{'='*60}")
-        print(f"  下载: {self.stats.downloaded}")
-        print(f"  上传: {self.stats.uploaded}")
-        print(f"  秒传: {self.stats.reuse_count}")
-        print(f"  跳过 (空): {self.stats.skipped_empty}")
-        print(f"  跳过 (已存在): {self.stats.skipped_exists}")
-        print(f"  失败: {self.stats.failed_download + self.stats.failed_upload}")
-        print(f"  上传量: {self.stats.bytes_uploaded / 1e9:.2f} GB")
+        console.print()
+        summary = Table(title=f"[bold]✓ {self.volume} 完成[/bold]", box=box.ROUNDED)
+        summary.add_column("指标", style="cyan")
+        summary.add_column("数值", style="green", justify="right")
+
+        summary.add_row("下载", str(self.stats.downloaded))
+        summary.add_row("上传", str(self.stats.uploaded))
+        summary.add_row("秒传", str(self.stats.reuse_count))
+        summary.add_row("跳过 (空)", str(self.stats.skipped_empty))
+        summary.add_row("跳过 (已存在)", str(self.stats.skipped_exists))
+        summary.add_row("失败", str(self.stats.failed_download + self.stats.failed_upload))
+        summary.add_row("上传量", f"{self.stats.bytes_uploaded / 1e9:.2f} GB")
+
+        console.print(summary)
 
 
 # ==================== 主函数 ====================
+
+def run_pipeline(volume: str = None, all_volumes: bool = False):
+    """
+    运行流水线 (供 Colab/Jupyter 直接调用)
+
+    用法:
+        run_pipeline("PHerc0139")           # 处理单个 volume
+        run_pipeline(all_volumes=True)      # 处理所有 volumes
+    """
+    console = Console()
+
+    # 初始化 123云盘
+    console.print("[yellow]初始化 123云盘...[/yellow]")
+    client = YunPanClient()
+
+    # 获取 token (带重试)
+    for attempt in range(5):
+        try:
+            client.ensure_token()
+            console.print("[green]Token 获取成功[/green]")
+            break
+        except Exception as e:
+            if attempt == 4:
+                raise
+            wait_time = (2 ** attempt) + 1
+            console.print(f"[red]Token 获取失败: {e}[/red]")
+            console.print(f"等待 {wait_time}s 后重试...")
+            time.sleep(wait_time)
+
+    time.sleep(1)
+
+    # 创建根目录
+    root_dir_id = client.create_folder("ssl_unlabeled_320")
+    console.print(f"根目录 ID: [cyan]{root_dir_id}[/cyan]")
+
+    # 确定要处理的 volumes
+    if volume:
+        if volume not in VOLUMES:
+            console.print(f"[red]未知 volume: {volume}[/red]")
+            console.print(f"可用: {list(VOLUMES.keys())}")
+            return
+        volumes_to_process = {volume: VOLUMES[volume]}
+    elif all_volumes:
+        volumes_to_process = VOLUMES
+    else:
+        first = next(iter(VOLUMES.items()))
+        volumes_to_process = {first[0]: first[1]}
+        console.print(f"默认处理: [cyan]{first[0]}[/cyan]")
+
+    # 处理每个 volume
+    for vol_name, vol_url in volumes_to_process.items():
+        vol_dir_id = client.create_folder(vol_name, root_dir_id)
+        console.print(f"Volume 目录: [cyan]{vol_name}[/cyan] (ID: {vol_dir_id})")
+
+        pipeline = Pipeline(vol_name, vol_url, vol_dir_id, client)
+        pipeline.run()
+
+    console.print("\n[bold green]✓ 全部完成![/bold green]")
+
 
 def main():
     import argparse
@@ -829,7 +935,9 @@ def main():
     parser.add_argument("--volume", type=str, help="处理指定 volume")
     parser.add_argument("--all", action="store_true", help="处理所有 volumes")
     parser.add_argument("--list", action="store_true", help="列出所有 volumes")
-    args = parser.parse_args()
+
+    # 使用 parse_known_args 忽略 Jupyter 的额外参数
+    args, _ = parser.parse_known_args()
 
     if args.list:
         print("可用 Volumes:")
@@ -837,57 +945,7 @@ def main():
             print(f"  - {name}")
         return
 
-    # 初始化 123云盘
-    print("初始化 123云盘...")
-    client = YunPanClient()
-
-    # 获取 token (带重试)
-    for attempt in range(5):
-        try:
-            client.ensure_token()
-            print("Token 获取成功")
-            break
-        except Exception as e:
-            if attempt == 4:
-                raise
-            wait_time = (2 ** attempt) + 1
-            print(f"Token 获取失败: {e}")
-            print(f"等待 {wait_time}s 后重试...")
-            time.sleep(wait_time)
-
-    # 等待一下避免立即触发限流
-    time.sleep(1)
-
-    # 创建根目录
-    root_dir_id = client.create_folder("ssl_unlabeled_320")
-    print(f"根目录 ID: {root_dir_id}")
-
-    # 确定要处理的 volumes
-    if args.volume:
-        if args.volume not in VOLUMES:
-            print(f"未知 volume: {args.volume}")
-            print(f"可用: {list(VOLUMES.keys())}")
-            return
-        volumes_to_process = {args.volume: VOLUMES[args.volume]}
-    elif args.all:
-        volumes_to_process = VOLUMES
-    else:
-        # 默认处理第一个
-        first = next(iter(VOLUMES.items()))
-        volumes_to_process = {first[0]: first[1]}
-        print(f"默认处理: {first[0]} (使用 --all 处理所有)")
-
-    # 处理每个 volume
-    for vol_name, vol_url in volumes_to_process.items():
-        # 创建 volume 目录
-        vol_dir_id = client.create_folder(vol_name, root_dir_id)
-        print(f"Volume 目录: {vol_name} (ID: {vol_dir_id})")
-
-        # 运行流水线
-        pipeline = Pipeline(vol_name, vol_url, vol_dir_id, client)
-        pipeline.run()
-
-    print("\n✅ 全部完成!")
+    run_pipeline(volume=args.volume, all_volumes=args.all)
 
 
 if __name__ == "__main__":

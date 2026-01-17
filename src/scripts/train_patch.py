@@ -31,7 +31,7 @@ from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.strategies import DDPStrategy
 from monai.networks.nets import SegResNetDS
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.lightning_module import VesuviusSegmentationModule
 from core.callbacks import StepProfiler
 from data.augmentations import get_train_transforms, get_val_transforms
