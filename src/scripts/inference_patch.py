@@ -60,8 +60,8 @@ if USE_KAGGLE:
 else:
     # Local debugging paths
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    DATA_DIR = Path("../data")
-    OUTPUT_DIR = Path("../outputs/inference")
+    DATA_DIR = Path("../../data")
+    OUTPUT_DIR = Path("../../outputs/inference")
     TEST_DIR = DATA_DIR / "npy_fullres" / "images"
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # ======================================================

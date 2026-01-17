@@ -70,10 +70,10 @@ if USE_KAGGLE:
 else:
     print("💻 Local Environment")
     sys.path.insert(0, str(Path(__file__).parent.parent))
-    DATA_DIR = Path("../data")
-    CHECKPOINT = "../logs/segresnet_seqsplit_1210_1621/checkpoints/epoch_153_dice_0.7368.ckpt"
+    DATA_DIR = Path("../../data")
+    CHECKPOINT = "../../logs/segresnet_seqsplit_1210_1621/checkpoints/epoch_153_dice_0.7368.ckpt"
     TEST_DIR = DATA_DIR / "npy_160" / "images"
-    OUTPUT_DIR = Path("../outputs/inference")
+    OUTPUT_DIR = Path("../../outputs/inference")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ==================== 推理配置 ====================

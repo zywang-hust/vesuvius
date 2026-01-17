@@ -41,7 +41,7 @@ from data.patch_datamodule import PatchDataModule
 
 # ==================== 硬编码配置 ====================
 # 数据
-DATA_DIR = "../../../data/npy_fullres"
+DATA_DIR = "../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样

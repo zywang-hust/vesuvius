@@ -213,7 +213,7 @@ class VesuviusDataModule(pl.LightningDataModule):
 if __name__ == "__main__":
     print("Testing VesuviusDataset...")
 
-    data_dir = "../data/npy_160_nearest"
+    data_dir = "../../data/npy_160_nearest"
     train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(data_dir)
 
     train_ds = VesuviusDataset(train_imgs, train_lbls)

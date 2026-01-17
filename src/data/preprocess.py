@@ -13,8 +13,8 @@
 """
 
 # ==================== 硬编码配置 ====================
-DATA_DIR = "../data/raw"
-OUTPUT_DIR = "../data/npy_320_nearest"
+DATA_DIR = "../../data/raw"
+OUTPUT_DIR = "../../data/npy_320_nearest"
 TARGET_SIZE = 320
 OVERWRITE = True  # 重新生成
 # ====================================================
