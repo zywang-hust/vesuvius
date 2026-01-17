@@ -187,6 +187,25 @@ class PatchDataset(IterableDataset):
         patch_image = image[:, d0:d1, h0:h1, w0:w1].copy()
         patch_label = label[:, d0:d1, h0:h1, w0:w1].copy()
 
+        # 处理边界情况：如果 patch 小于目标大小，进行 padding
+        actual_shape = np.array(patch_image.shape[1:])  # (D, H, W)
+        if not np.all(actual_shape == self.patch_size):
+            # 计算需要 padding 的量
+            pad_needed = self.patch_size - actual_shape
+            pad_width = [(0, 0)]  # channel 维度不 pad
+            for pad in pad_needed:
+                if pad > 0:
+                    # 对称 padding
+                    pad_before = pad // 2
+                    pad_after = pad - pad_before
+                    pad_width.append((pad_before, pad_after))
+                else:
+                    pad_width.append((0, 0))
+
+            # Padding (使用 edge mode 保持边界值)
+            patch_image = np.pad(patch_image, pad_width, mode='edge')
+            patch_label = np.pad(patch_label, pad_width, mode='edge')
+
         return patch_image, patch_label
 
     def __iter__(self):
@@ -197,13 +216,13 @@ class PatchDataset(IterableDataset):
 
         # 验证时固定种子，训练时每个 rank + worker 使用不同种子
         if self.seed is not None:
-            base_seed = self.seed + self.rank * 100000 + worker_id * 1000
+            base_seed = (self.seed + self.rank * 100000 + worker_id * 1000) % (2**31)
         else:
             base_seed = (
                 int(time.time() * 1000) % (2**31)
                 + self.rank * 100000
                 + worker_id * 1000
-            )
+            ) % (2**31)
         rng = np.random.RandomState(base_seed)
 
         num_iterations = (self.num_patches + self.batch_size - 1) // self.batch_size
@@ -216,8 +235,8 @@ class PatchDataset(IterableDataset):
             batch_labels = []
 
             for idx, vol_id in enumerate(selected_ids):
-                # 决定是否强制前景 (随机 33% 概率)
-                force_fg = rng.rand() < self.oversample
+                # 决定是否强制前景 (batch 后 33% 确定性选择，nnUNet 风格)
+                force_fg = idx >= round(self.batch_size * (1 - self.oversample))
 
                 # 选择 patch 中心（使用同一个 rng）
                 center = self._get_patch_center(vol_id, force_fg, rng)

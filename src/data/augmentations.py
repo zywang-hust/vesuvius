@@ -72,7 +72,8 @@ def get_train_transforms(mode='full'):
                     fill_value=0.0,
                     prob=0.5,
                 ),
-            ]
+            ],
+            map_items=False,
         )
 
     else:

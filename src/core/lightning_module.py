@@ -69,6 +69,13 @@ class VesuviusSegmentationModule(pl.LightningModule):
 
         # Deep Supervision: 多尺度输出
         if isinstance(outputs, list):
+            # 检查权重数量匹配输出数量（在循环前检查，避免 IndexError）
+            if len(outputs) != len(self.ds_weights):
+                raise ValueError(
+                    f"Deep Supervision outputs count ({len(outputs)}) != "
+                    f"ds_weights count ({len(self.ds_weights)})"
+                )
+
             total_loss = 0.0
             total_dice = 0.0
             total_focal = 0.0
@@ -77,10 +84,12 @@ class VesuviusSegmentationModule(pl.LightningModule):
                 if i > 0:
                     scale = 2**i
                     # 确保 labels 有 channel 维度以便 interpolate
-                    if labels.dim() == 4:
+                    if labels.dim() == 4:  # (B, D, H, W)
                         labels_for_interp = labels.unsqueeze(1).float()
-                    else:
+                        need_squeeze = True
+                    else:  # (B, 1, D, H, W)
                         labels_for_interp = labels.float()
+                        need_squeeze = False
 
                     labels_scaled = torch.nn.functional.interpolate(
                         labels_for_interp,
@@ -89,7 +98,7 @@ class VesuviusSegmentationModule(pl.LightningModule):
                     ).long()
 
                     # 恢复到原始维度格式
-                    if labels.dim() == 4:
+                    if need_squeeze:
                         labels_scaled = labels_scaled.squeeze(1)
                 else:
                     labels_scaled = labels
@@ -100,7 +109,7 @@ class VesuviusSegmentationModule(pl.LightningModule):
                 total_focal += self.ds_weights[i] * loss_dict["focal"]
 
             # 归一化
-            weight_sum = sum(self.ds_weights[: len(outputs)])
+            weight_sum = sum(self.ds_weights)
             loss_val = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
@@ -161,20 +170,10 @@ class VesuviusSegmentationModule(pl.LightningModule):
         preds_bin = (preds > 0.5).float()
         labels_bin = (labels == 1).float()
 
-        # Sample-wise Dice 计算（避免 DDP 不同 batch size 的问题）
-        batch_size = images.shape[0]
-        dices = []
-        for i in range(batch_size):
-            pred_i = preds_bin[i]
-            label_i = labels_bin[i]
-            mask_i = mask[i]
-
-            intersection_i = (pred_i * label_i * mask_i.float()).sum()
-            union_i = ((pred_i + label_i) * mask_i.float()).sum()
-            dice_i = (2.0 * intersection_i + 1e-6) / (union_i + 1e-6)
-            dices.append(dice_i)
-
-        dice = torch.stack(dices).mean()
+        # Batch-wise Dice 计算（Micro-averaging，所有 voxels 池化）
+        intersection = (preds_bin * labels_bin * mask.float()).sum()
+        union = ((preds_bin + labels_bin) * mask.float()).sum()
+        dice = (2.0 * intersection + 1e-6) / (union + 1e-6)
 
         self.log(
             "val/loss",

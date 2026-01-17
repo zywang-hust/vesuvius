@@ -224,8 +224,8 @@ def main():
         strategy="auto"
         if NUM_DEVICES == 1
         else DDPStrategy(
-            find_unused_parameters=True,
-            static_graph=False,  # 禁用 static_graph 以兼容自定义 autograd
+            find_unused_parameters=False,  # SegResNetDS 所有参数都参与梯度
+            static_graph=True,  # 静态计算图优化性能
             gradient_as_bucket_view=True,
         ),
         precision=PRECISION,
