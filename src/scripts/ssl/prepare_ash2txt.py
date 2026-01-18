@@ -1,7 +1,8 @@
 """
 ash2txt 数据下载与合并到 raw/
-- 下载 imagesTr + labelsTr 到 ash2txt/
-- 符号链接到 raw/train_images/ 和 raw/train_labels/
+- 从 123 网盘下载 ash2txt.tar
+- 解压到 ash2txt/
+- 软连接到 raw/train_images/ 和 raw/train_labels/
 - 更新 raw/train.csv
 - 现有 preprocess.py 等脚本零修改
 """
@@ -18,15 +19,17 @@ from tqdm import tqdm
 # 执行步骤: "download", "merge", "verify", "all"
 STEP = "all"
 
-BASE_URL = "https://dl.ash2txt.org/datasets/seg-derived-recto-surfaces"
+# 123 网盘下载链接
+DOWNLOAD_URL = "https://115-25-208-39.pd1.cjjd19.com/1135-vip-download-cdn.123295.com/123-570/16bb6b0b/1853145550-0/16bb6b0b5f07b0700889d524a988463a/c-m105?v=5&t=1769308204&r=BHHXM0&bzc=1&bzs=313835333134353535303a323a313a3138313036353337343732&ur=aavgaaaganagvbl&urn=1&s=17693082044860b8e7320633f2d5f1fe96ef522bf9&bzp=0&bi=3237744027&filename=ash2txt.tar&x-mf-biz-cid=0afa03bc-c212-41b2-9f4d-59b08174afd3-5baabb&auto_redirect=0&ndcp=1&cache_type=1"
 
 # 数据根目录: vesuvius/data/
 DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 
-# ash2txt 下载目录
+# ash2txt 目录
 ASH2TXT_DIR = DATA_DIR / "ash2txt"
 ASH2TXT_IMAGES = ASH2TXT_DIR / "imagesTr"
 ASH2TXT_LABELS = ASH2TXT_DIR / "labelsTr"
+ASH2TXT_TAR = DATA_DIR / "ash2txt.tar"
 
 # 目标目录 (现有 Kaggle 数据)
 RAW_DIR = DATA_DIR / "raw"
@@ -55,75 +58,50 @@ def parse_ash2txt_name(filename: str) -> dict:
     return None
 
 
-def get_file_list(subdir: str) -> list:
-    """从网页获取文件列表"""
-    import urllib.request
-    url = f"{BASE_URL}/{subdir}/"
-    with urllib.request.urlopen(url, timeout=60) as resp:
-        html = resp.read().decode()
-
-    if subdir == "imagesTr":
-        pattern = r's\d+_z\d+_y\d+_x\d+_0000\.tif'
-    else:
-        pattern = r's\d+_z\d+_y\d+_x\d+\.tif'
-
-    files = sorted(set(re.findall(pattern, html)))
-    return files
-
-
 def step_download():
-    """下载 ash2txt imagesTr 和 labelsTr"""
+    """从 123 网盘下载 ash2txt.tar 并解压"""
     print("=" * 60)
-    print("Step 1: 下载 ash2txt 数据")
+    print("Step 1: 下载并解压 ash2txt")
     print("=" * 60)
 
-    for subdir, target_dir in [("imagesTr", ASH2TXT_IMAGES), ("labelsTr", ASH2TXT_LABELS)]:
-        print(f"\n[{subdir}]")
-        target_dir.mkdir(parents=True, exist_ok=True)
+    # 检查是否已解压
+    if ASH2TXT_IMAGES.exists() and ASH2TXT_LABELS.exists():
+        img_count = len(list(ASH2TXT_IMAGES.glob("*.tif")))
+        lbl_count = len(list(ASH2TXT_LABELS.glob("*.tif")))
+        if img_count > 0 and lbl_count > 0:
+            print(f"  已存在: {img_count} images, {lbl_count} labels")
+            print("  跳过下载")
+            return
 
-        # 获取文件列表
-        cache_file = ASH2TXT_DIR / f"{subdir}_files.txt"
-        if cache_file.exists():
-            with open(cache_file) as f:
-                files = [l.strip() for l in f if l.strip()]
-        else:
-            print("  获取文件列表...")
-            files = get_file_list(subdir)
-            with open(cache_file, 'w') as f:
-                f.write('\n'.join(files))
-
-        print(f"  总文件数: {len(files)}")
-
-        # 检查已下载
-        existing = set(f.name for f in target_dir.glob("*.tif"))
-        to_download = [f for f in files if f not in existing]
-        print(f"  已存在: {len(existing)}, 需下载: {len(to_download)}")
-
-        if not to_download:
-            print("  全部已下载!")
-            continue
-
-        # 生成 URL 列表
-        url_file = ASH2TXT_DIR / f"{subdir}_urls.txt"
-        with open(url_file, 'w') as f:
-            for filename in to_download:
-                url = f"{BASE_URL}/{subdir}/{filename}"
-                f.write(f"{url}\n  out={filename}\n")
-
-        # aria2c 下载
+    # 下载
+    if not ASH2TXT_TAR.exists():
+        print(f"  下载到: {ASH2TXT_TAR}")
         cmd = [
             "aria2c",
-            "-i", str(url_file),
-            "-d", str(target_dir),
-            "-x", "8", "-s", "8", "-j", "8",
+            DOWNLOAD_URL,
+            "-d", str(DATA_DIR),
+            "-o", "ash2txt.tar",
+            "-x", "16", "-s", "16", "-j", "1",
             "-k", "1M",
             "--continue=true",
             "--max-tries=5",
-            "--retry-wait=3",
-            "--console-log-level=warn",
+            "--console-log-level=notice",
         ]
-        print(f"  下载中...")
         subprocess.run(cmd)
+    else:
+        print(f"  tar 已存在: {ASH2TXT_TAR}")
+
+    # 解压
+    print(f"\n  解压中...")
+    subprocess.run(["tar", "-xf", str(ASH2TXT_TAR), "-C", str(DATA_DIR)])
+
+    # 验证
+    img_count = len(list(ASH2TXT_IMAGES.glob("*.tif")))
+    lbl_count = len(list(ASH2TXT_LABELS.glob("*.tif")))
+    print(f"  解压完成: {img_count} images, {lbl_count} labels")
+
+    # 可选：删除 tar
+    # ASH2TXT_TAR.unlink()
 
 
 def step_merge():
