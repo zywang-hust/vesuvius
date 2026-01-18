@@ -105,16 +105,18 @@ def main():
     print("=" * 60)
 
     raw_dir = DATA_DIR / "raw"
-    if raw_dir.exists() and (raw_dir / "train_images").exists():
+    raw_dir.mkdir(exist_ok=True)
+
+    if (raw_dir / "train_images").exists():
         img_count = len(list((raw_dir / "train_images").glob("*.tif")))
         if img_count > 2000:
             print(f"已存在: {img_count} 个文件")
         else:
             print("解压中...")
-            subprocess.run(["tar", "-xf", str(tar_file), "-C", str(DATA_DIR)], check=True)
+            subprocess.run(["tar", "-xf", str(tar_file), "-C", str(raw_dir)], check=True)
     else:
         print("解压中...")
-        subprocess.run(["tar", "-xf", str(tar_file), "-C", str(DATA_DIR)], check=True)
+        subprocess.run(["tar", "-xf", str(tar_file), "-C", str(raw_dir)], check=True)
 
     # 验证
     print("\n" + "=" * 60)
