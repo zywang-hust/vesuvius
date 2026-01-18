@@ -14,9 +14,9 @@
 
 # ==================== 硬编码配置 ====================
 DATA_DIR = "../../data/raw"
-OUTPUT_DIR = "../../data/npy_320_nearest"
-TARGET_SIZE = 320
-OVERWRITE = True  # 重新生成
+OUTPUT_DIR = "../../data/npy_160_nearest"
+TARGET_SIZE = 160
+OVERWRITE = False  # 跳过已存在的文件（增量处理）
 # ====================================================
 
 import os
