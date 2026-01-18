@@ -1,6 +1,6 @@
 """
 ash2txt 数据下载与合并到 raw/
-- 从 123 网盘下载 ash2txt.tar
+- 从 123 网盘下载 ash2txt.tar (通过 OpenAPI 获取动态下载链接)
 - 解压到 ash2txt/
 - 软连接到 raw/train_images/ 和 raw/train_labels/
 - 更新 raw/train.csv
@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pandas as pd
+import requests
 import tifffile
 from tqdm import tqdm
 
@@ -19,8 +20,10 @@ from tqdm import tqdm
 # 执行步骤: "download", "merge", "verify", "all"
 STEP = "all"
 
-# 123 网盘下载链接
-DOWNLOAD_URL = "https://115-25-208-39.pd1.cjjd19.com/1135-vip-download-cdn.123295.com/123-570/16bb6b0b/1853145550-0/16bb6b0b5f07b0700889d524a988463a/c-m105?v=5&t=1769308204&r=BHHXM0&bzc=1&bzs=313835333134353535303a323a313a3138313036353337343732&ur=aavgaaaganagvbl&urn=1&s=17693082044860b8e7320633f2d5f1fe96ef522bf9&bzp=0&bi=3237744027&filename=ash2txt.tar&x-mf-biz-cid=0afa03bc-c212-41b2-9f4d-59b08174afd3-5baabb&auto_redirect=0&ndcp=1&cache_type=1"
+# 123pan OpenAPI 配置
+PAN123_CLIENT_ID = "6386a924c02c4bbdb8d6c3544906297e"
+PAN123_CLIENT_SECRET = "ae6433fce0694947b82edc0272c8891e"
+PAN123_FILE_ID = 25551917  # ash2txt.tar 的文件 ID
 
 # 数据根目录: vesuvius/data/
 DATA_DIR = Path(__file__).resolve().parents[3] / "data"
@@ -43,6 +46,33 @@ RAW_CSV_BACKUP = RAW_DIR / "train_kaggle_only.csv"
 # ID 分配：ash2txt 从 2_000_000_001 起
 ASH2TXT_ID_START = 2_000_000_001
 # =============================================
+
+
+def get_pan123_access_token() -> str:
+    """获取 123pan 访问令牌"""
+    resp = requests.post(
+        "https://open-api.123pan.com/api/v1/access_token",
+        headers={"Platform": "open_platform", "Content-Type": "application/json"},
+        json={"clientID": PAN123_CLIENT_ID, "clientSecret": PAN123_CLIENT_SECRET},
+    )
+    data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"获取 access_token 失败: {data}")
+    return data["data"]["accessToken"]
+
+
+def get_pan123_download_url(file_id: int) -> str:
+    """获取 123pan 文件下载链接"""
+    token = get_pan123_access_token()
+    resp = requests.get(
+        "https://open-api.123pan.com/api/v1/file/download_info",
+        headers={"Authorization": f"Bearer {token}", "Platform": "open_platform"},
+        params={"fileId": file_id},
+    )
+    data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(f"获取下载链接失败: {data}")
+    return data["data"]["downloadUrl"]
 
 
 def parse_ash2txt_name(filename: str) -> dict:
@@ -75,10 +105,12 @@ def step_download():
 
     # 下载
     if not ASH2TXT_TAR.exists():
+        print(f"  获取 123pan 下载链接...")
+        download_url = get_pan123_download_url(PAN123_FILE_ID)
         print(f"  下载到: {ASH2TXT_TAR}")
         cmd = [
             "aria2c",
-            DOWNLOAD_URL,
+            download_url,
             "-d", str(DATA_DIR),
             "-o", "ash2txt.tar",
             "-x", "16", "-s", "16", "-j", "1",
