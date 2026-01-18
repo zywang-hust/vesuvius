@@ -10,45 +10,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Kaggle Competition**: Vesuvius Challenge - Surface Detection (Nov 2025 - Feb 2026)
 
-### Background
-The Villa dei Papiri library is the only surviving classical antiquity library. When Mount Vesuvius erupted in AD 79, its scrolls were carbonized into fragile bundles. Physical unrolling would destroy them, so virtual unwrapping via CT scans is the only viable approach.
-
 ### Task
-Segment papyrus scroll surfaces in 3D CT scans to enable virtual unwrapping. The model must trace the scroll's **recto surface** (horizontal fiber layer facing the scroll's center) as it winds through folds, gaps, and compression distortions.
+Segment papyrus scroll surfaces in 3D CT scans. Model traces the scroll's **recto surface** (horizontal fiber layer) through folds, gaps, and compression distortions.
 
 ### Key Challenges
-1. **Topological correctness**: Avoid artificial mergers (bridges) between different sheets and splits within the same sheet
-2. **Noise handling**: CT scans contain compression artifacts and material damage
-3. **Incomplete labeling**: Labels have ignore regions (label=2) where annotation is uncertain
-4. **Complex geometry**: Sheets are tightly wound, frayed, and sometimes touching
-
-### Impact
-Success could unlock works of philosophy, poetry, and history that haven't been read in ~2,000 years. Previous Vesuvius Challenge already revealed ancient book titles and passages from sealed scrolls.
+1. **Topological correctness**: Avoid bridges between sheets and splits within sheets
+2. **Incomplete labeling**: Labels have ignore regions (label=2)
+3. **Complex geometry**: Tightly wound, frayed, sometimes touching layers
 
 ## Commands
 
 ```bash
-# Training (两种方式)
 cd src/scripts
-python train.py --name my_experiment --offline    # 160³ 全图训练 (8卡 DDP)
-python train_patch.py                              # Patch 训练 (nnUNet 风格)
 
-# Debug mode (2 batches for quick testing)
-python train.py --debug
+# Training (硬编码配置，无命令行参数)
+python train.py                    # 160³ 全图训练 (8卡 DDP)
+python train_patch.py              # Patch 训练 (nnUNet 风格)
 
-# Evaluation on validation set with full metrics
-python evaluate.py
+# Evaluation
+python evaluate.py                 # 验证集评估 (Dice, TopoScore, SurfaceDice, VOI)
+python evaluate_postprocess.py     # 后处理方法对比: Simple vs Hysteresis vs Meijering
 
-# Post-process comparison (hysteresis vs meijering)
-python evaluate_postprocess.py
+# Inference
+python inference.py                # 全图推理 (下采样 160³ + TTA + Hysteresis)
+python inference_patch.py          # 滑窗推理 (原始分辨率, 192³ patch)
 
-# Inference for submission (两种方式)
-python inference.py              # 全图推理 (下采样到 160³)
-python inference_patch.py        # 滑窗推理 (原始分辨率, 192³ patch)
-
-# Data preprocessing (resize + distance maps)
-cd src
-python -m data.preprocess --size 160 --data_dir ../data/raw --output_dir ../data/npy_160_nearest
+# Data preprocessing
+cd src && python -m data.preprocess --size 160 --data_dir ../data/raw --output_dir ../data/npy_160_nearest
 
 # Install metric library
 cd metrics/topological-metrics-kaggle && pip install -e .
@@ -59,763 +47,219 @@ cd metrics/topological-metrics-kaggle && pip install -e .
 ```
 src/
 ├── scripts/
-│   ├── train.py              # 160³ 全图训练 (Lightning)
-│   ├── train_patch.py        # Patch 训练 (nnUNet 风格, 原始分辨率)
-│   ├── inference.py          # 全图推理 (下采样 + TTA)
-│   ├── inference_patch.py    # 滑窗推理 (192³ patch, 50% overlap, 高斯加权)
-│   ├── evaluate.py           # 验证集评估 (TopoScore, SurfaceDice, VOI)
-│   ├── evaluate_postprocess.py  # 后处理方法对比评估
+│   ├── train.py              # 160³ 全图训练 (Lightning, 硬编码配置)
+│   ├── train_patch.py        # Patch 训练 (nnUNet 风格)
+│   ├── inference.py          # 全图推理 (Hysteresis 默认开启)
+│   ├── inference_patch.py    # 滑窗推理 (192³ patch, 高斯加权)
+│   ├── evaluate.py           # 验证集评估
+│   ├── evaluate_postprocess.py  # 后处理方法对比 (Simple/Hysteresis/Meijering)
 │   ├── export_3d_view.py     # 导出 3D 可视化数据
-│   └── ssl/                  # 自监督学习 (实验性)
+│   └── ssl/                  # 自监督学习
+│       ├── ssl_pipeline.py       # SSL 训练 pipeline
+│       ├── download_unlabeled.py # 下载无标签数据
+│       └── prepare_ash2txt.py    # ash2txt 数据准备
 ├── core/
-│   ├── models.py             # Model factory: SegResNet, SegResNetDS, UNet, SwinUNETR, MedNeXt
-│   ├── metrics.py            # Parallel metrics (8 processes × 8 threads EDT)
-│   ├── lightning_module.py   # PyTorch Lightning Module
-│   └── callbacks.py          # Lightning Callbacks
+│   ├── models.py             # build_model(): SegResNet, SegResNetDS, UNet, SwinUNETR, MedNeXt
+│   ├── metrics.py            # Parallel metrics (EDT)
+│   ├── lightning_module.py   # VesuviusSegmentationModule (统一 Lightning 模块)
+│   └── callbacks.py          # StepProfiler 等 callbacks
 ├── data/
-│   ├── dataset.py            # Dataset, DataModule, GPU augmentation
-│   ├── patch_dataset.py      # Patch Dataset (nnUNet 风格采样)
+│   ├── dataset.py            # VesuviusDataset, VesuviusDataModule
+│   ├── augmentations.py      # 统一增强配置: get_train_transforms(mode), get_val_transforms()
+│   ├── patch_dataset.py      # Patch Dataset
 │   ├── patch_datamodule.py   # Patch DataModule
-│   ├── augmentations.py      # GPU 增强配置
-│   ├── preprocess.py         # Volume resizing (160³)
-│   └── preprocess_fullres.py # 全分辨率预处理 (320³)
+│   └── preprocess.py         # Volume resizing
 ├── losses/
-│   └── dice_focal.py         # DiceFocalLoss (当前使用)
+│   └── dice_focal.py         # DiceFocalLoss
 └── postprocess/
     └── sheetness.py          # Frangi Sheetness 滤波器
 
-experiments/                   # 实验性代码 (不在生产流程中)
-├── marching_ants/            # 拓扑后处理 (Dijkstra 分离)
+experiments/                   # 实验性代码
+├── marching_ants/            # 拓扑后处理 (Dijkstra)
 └── export_patch_pred.py      # Patch 预测导出
 ```
 
-**Single-file philosophy**: Each module is self-contained (<400 lines). Clear separation of concerns makes debugging and modifications straightforward.
+### Data Flow
+
+1. Raw CT volumes (TIF) → `preprocess.py` (resize to 160³) → Save as `.npy`
+2. DataModule loads `.npy`, splits sequentially (front 80% train, back 20% val)
+3. **Augmentation in DataLoader workers (CPU)**, not GPU
+4. Transfer to GPU → Forward pass → Loss (ignore_label=2)
+5. Validation: Compute Dice, optional TopoScore/SurfaceDice/VOI
 
 ### Key Design Patterns
 
-#### **Data Flow**
-1. Raw CT volumes (TIF) → Preprocess (resize to 160³/256³) → Save as `.npy`
-2. DataModule loads `.npy`, splits by scroll_id or sequentially
-3. CPU loads data as float16 → Transfer to GPU → Apply augmentation on GPU
-4. Forward pass through model → Loss computation (ignore_label=2 handled)
-5. Validation: Compute Dice, Surface Dice (parallel), optional topometrics
+**增强配置** (`src/data/augmentations.py`):
+```python
+# 两种模式
+get_train_transforms(mode='full')   # 全图训练: 较保守
+get_train_transforms(mode='patch')  # Patch训练: 更激进 (CoarseDropout, GaussianSmooth, AdjustContrast)
+```
 
-#### **GPU Optimization**
-- **Augmentation on GPU**: `on_after_batch_transfer()` applies MONAI transforms after transfer to reduce CPU-GPU overhead
-- **FP16 training**: Float16 tensors, mixed-precision compute, warmup scheduler
-- **Parallel metrics**: Surface Dice uses 8 processes × 8 threads for EDT computation
-- **Dual-GPU inference**: ThreadPoolExecutor splits test files between GPU0 and GPU1
-- **Label dtype optimization**: uint8 during transfer, long for loss computation
+**Lightning Module** (`src/core/lightning_module.py`):
+- 支持全图训练和 Patch 训练
+- Deep Supervision 多尺度损失
+- Warmup + CosineAnnealing scheduler
 
-#### **Training Pipeline**
-- **Lightning Module**: Encapsulates forward pass, loss, logging, optimizer
-- **Callbacks**: ModelCheckpoint (best 3 + last), EarlyStopping (20 epochs), LearningRateMonitor
-- **Scheduler**: Warmup (5 epochs) → CosineAnnealing
-- **Logging**: WandB (optional, use `--offline` to disable)
-
-### Critical Implementation Details
-
-#### **Data Preprocessing** (`src/data/preprocess.py`)
-- Resizes volumes from 320³ or 256³ to target size (160³, 256³, etc.)
-- Uses `scipy.ndimage.zoom` with `order=1` (bilinear) for images
-- Uses `order=0` (nearest) for labels to preserve class boundaries {0, 1, 2}
-- Computes distance maps: `dist_map = dist_to_fg - dist_to_bg` (signed distance)
-- Multi-process with worker initialization to prevent CPU thread contention
-
-#### **Augmentation Strategy** (`src/data/dataset.py`)
-Applied **on GPU** during training via MONAI transforms in `on_after_batch_transfer()`:
-- **Geometric**: RandFlipd (3 axes, 50%), RandRotated (±30°/±0.52rad, 各轴)
-- **Occlusion**: RandCoarseDropoutd (20 holes × 24³, 当前消融关闭)
-- **Intensity**: RandShiftIntensityd (±0.1), RandGaussianNoised (σ=0.01)
-- **Mode**: Bilinear for images, nearest for labels to preserve discrete classes
-- **Validation**: No augmentation (empty transform compose)
-
-**当前配置**: RandRotated(±30°) 已恢复，RandRotate90d 关闭
-
-#### **Model Architecture** (`src/core/models.py`)
+## Model Architecture
 
 **Current model**: **SegResNetDS** (Deep Supervision, dsdepth=3)
-- Input: `(1, D, H, W)` → Output at training: `list[3]` = `[(B,2,160,160,160), (B,2,80,80,80), (B,2,40,40,40)]`
-- Output at inference: Full-resolution output used (index 0)
-- Parameters: `init_filters=32` (注意: SegResNetDS 不支持 dropout_prob)
-- **Why Deep Supervision?** Multi-scale loss improves gradient flow and convergence
+- Input: `(B, 1, D, H, W)` → Training output: `list[3]` at scales 160³, 80³, 40³
+- Inference: 只用 `outputs[0]` (全分辨率)
+- Parameters: `init_filters=32`
 
-**Alternative models available**:
-- **SegResNet**: Standard version without DS, faster single forward pass (supports dropout_prob)
-- **UNet**: `channels=(16, 32, 64, 128)`, `num_res_units=3` - lightweight baseline
-- **SwinUNETR**: `feature_size=48`, Swin encoder + UNet decoder, supports pretrained SSL weights
-- **MedNeXt**: ConvNeXt-based medical segmentation (2023)
+```python
+# 正确用法
+from core.models import build_model
+model = build_model(
+    name="segresnetds",
+    in_channels=1,
+    out_channels=2,
+    init_filters=32,
+)
 
-**Deep Supervision details**:
-- Loss computed at 3 scales with weights: `[1.0, 0.5, 0.25]`
-- Improves: gradient flow (↑), convergence speed (↑)
-- Limited impact on: topology errors (⭐), bridge artifacts (⭐), split errors (⭐⭐)
-- Typical improvement: Dice +1-3%
+# ⚠️ SegResNetDS 不支持 dropout_prob，SegResNet 支持
+```
 
-#### **Loss Function** (`src/losses/dice_focal.py`)
+## Loss Function
+
 ```python
 DiceFocalLoss(gamma=2.0, alpha=0.75, ignore_index=2)
 ```
-- **DiceLoss**: 处理类别不平衡
-- **FocalLoss**: γ=2.0 聚焦难分类样本，α=0.75 前景权重
-- **ignore_index=2**: 排除未标注区域
-- **Deep Supervision**: 多尺度损失权重 `[1.0, 0.5, 0.25]`
-
-**历史变更**:
-- `TverskyLoss + DiceCELoss` → `DiceFocalLoss` (commit 37261c4)
-
-#### **Data Split Strategy** (`src/data/dataset.py`)
-Two modes available:
-1. **scroll_id split** (`split_by_scroll_id()`): Train on some scrolls, validate on others
-2. **Sequential split** (`split_sequential()`): Front 80% train, back 20% validate (current baseline)
-
-**Current Implementation**: Sequential split (default)
-- **Total samples**: 806 across 6 scrolls
-- **Training set**: First 644 samples (80%)
-- **Validation set**: Last 162 samples (20%)
-- **Validation scroll_id distribution**:
-  - 34117: 75 samples (46%)
-  - 35360: 37 samples (23%)
-  - 26010: 25 samples (15%)
-  - 26002: 17 samples (11%)
-  - 44430: 5 samples (3%)
-  - 53997: 3 samples (2%)
-
-**Important**: The validation set contains samples from ALL 6 scrolls, NOT just scroll_id=26002. The split is purely sequential based on CSV row order, not based on scroll identity.
-
-## Competition Metric (Topology-Aware Scoring)
-
-**Final Score** = 0.30 × TopoScore + 0.35 × SurfaceDice@τ + 0.35 × VOI_score
-
-All three metrics are in [0, 1], higher is better. Leaderboard ranks by average score over all test volumes.
-
-```python
-# Official metric (topometrics library)
-from topometrics import compute_leaderboard_score
-
-report = compute_leaderboard_score(
-    predictions=pred_mask,  # 3D numpy, binary {0, 1}
-    labels=gt_mask,         # 3D numpy, {0, 1, 2}
-    ignore_label=2,
-    surface_tolerance=2.0,  # voxels
-    voi_alpha=0.3,
-)
-# report.score, report.topo.toposcore, report.surface_dice, report.voi.voi_score
-
-# Proxy metrics (src/core/metrics.py, faster for validation)
-from core.metrics import compute_metrics_parallel
-result = compute_metrics_parallel(pred, label, threshold=0.5, num_processes=8)
-```
-
-### Detailed Metric Breakdown
-
-#### 1. SurfaceDice@τ (35% weight) - Surface Proximity
-Measures fraction of surface points (pred + GT) within spatial tolerance τ of each other.
-- **τ = 2.0** (in physical spacing units)
-- **Tolerant to**: Slight boundary misplacement (≤2 voxels)
-- **Computation**: Extract voxelized surfaces → compute nearest-surface distances → count matches ≤ τ
-- **Edge cases**: Both empty → 1.0, one empty → 0.0
-
-#### 2. VOI_score (35% weight) - Instance Consistency
-Variation of Information measures split/merge errors in connected components.
-- **Formula**: VOI_score = 1 / (1 + α × VOI_total), where α=0.3
-- **VOI_total** = VOI_split + VOI_merge
-  - VOI_split = H(GT | Pred) - over-segmentation penalty
-  - VOI_merge = H(Pred | GT) - under-segmentation penalty
-- **Connectivity**: 26-connectivity in 3D
-- **Sensitive to**: Artificial bridges (merge↓) and within-sheet splits (split↓)
-
-#### 3. TopoScore (30% weight) - Topological Correctness
-Betti matching from algebraic topology compares topological features in each dimension.
-- **k=0 (components)**: Number of disconnected pieces
-- **k=1 (tunnels/handles)**: Number of loops/holes
-- **k=2 (cavities)**: Number of enclosed voids
-- **Weights**: w₀=0.34, w₁=0.33, w₂=0.33 (renormalized if dimension inactive)
-- **Computation**: Per-dimension Topological-F1 based on matched Betti numbers
-
-### Error Pattern vs Metric Response
-
-| Error Pattern | SurfaceDice@τ | VOI_score | TopoScore |
-|---------------|---------------|-----------|-----------|
-| Boundary shift ≤2 voxels | Tolerant (≈1.0) | Unaffected | Unaffected |
-| **Bridge between layers** | Local effect (may stay high) | **Merge ↓** | **k=0/k=1 ↓** |
-| **Split within sheet** | Local effect (may stay high) | **Split ↓** | **k=0 ↓** |
-| Spurious holes/handles | Local effect | Small/none | **k=1/k=2 ↓** |
-
-### Metric Implications for Model Design
-- **Avoid bridges**: Thin connections between layers devastate VOI_merge and TopoScore (k=0, k=1)
-- **Maintain continuity**: Breaks within a sheet hurt VOI_split and TopoScore (k=0)
-- **Surface tolerance**: ±2 voxel boundary errors are forgiven by SurfaceDice
-- **Augmentation strategy**:
-  - Coarse dropout (15.6%) trains model to handle gaps without breaking continuity
-  - No erosion/dilation augmentation (would alter topology)
-- **Loss design**: TverskyLoss (α=0.7) emphasizes recall to prevent splits
-
-## Dataset Details
-
-### Data Format Specification
-
-#### Raw Data (`data/raw/`)
-```
-data/raw/
-├── train.csv              # id, scroll_id 两列
-├── train_images/*.tif     # 原始 CT volumes
-└── train_masks/*.tif      # 原始标注
-```
-- **Image**: `(320, 320, 320)`, uint8, range `[0, 255]`
-- **Label**: `(320, 320, 320)`, uint8, values `{0, 1, 2}`
-- **文件名**: 纯数字 ID (如 `1004283650.tif`)
-- **样本数**: 786
-
-#### Preprocessed Data (`data/npy_160/`)
-```
-data/npy_160/
-├── train.csv              # 同 raw
-├── images/*.npy           # 预处理后的 volumes
-└── labels/*.npy           # 预处理后的标注
-```
-- **Image**: `(1, 160, 160, 160)`, float16, range `[0.0, 1.0]`
-- **Label**: `(1, 160, 160, 160)`, uint8, values `{0, 1, 2}`
-- **文件名**: 纯数字 ID (如 `1004283650.npy`)
-- **Channel 维度**: 第 0 维是 channel，用于 MONAI transforms 兼容
-
-#### Data Loading Pipeline
-```python
-# Dataset.__getitem__ 返回
-image: torch.Tensor  # (1, 160, 160, 160), float16
-label: torch.Tensor  # (1, 160, 160, 160), uint8
-frag_id: str         # 如 "1004283650"
-
-# on_after_batch_transfer 后
-images: torch.Tensor  # (B, 1, 160, 160, 160), float32
-labels: torch.Tensor  # (B, 1, 160, 160, 160), long
-```
-
-### Data Acquisition
-- **Source**: Herculaneum papyrus scrolls (carbonized in AD 79)
-- **CT Scanners**:
-  - ESRF synchrotron (Grenoble, beamline BM18)
-  - DLS synchrotron (Oxford, beamline I12)
-- **Format**: 3D volumetric chunks, variable dimensions (mostly 320³, some 256³)
-
-### Papyrus Structure
-- **Two-layer composition**:
-  - **Recto**: Horizontal fibers (target surface, faces scroll center/umbilicus)
-  - **Verso**: Vertical fibers (on top of recto)
-- **Ideal segmentation**: Recto surface only
-- **Acceptable segmentation**: Combined recto+verso position (within reasonable approximation)
-- **State**: Partially damaged, frayed from carbonization
-
-### Label Distribution
-
-| scroll_id | Count | Characteristics |
-|-----------|-------|-----------------|
-| 34117 | 382 | ~49% unlabeled (many ignore regions) |
-| 35360 | 176 | Mixed labeling quality |
-| 26010 | 130 | Medium quality |
-| 26002 | 88 | **Fully labeled, clean, recommended for validation** |
-| 44430 | 17 | Rare, limited training signal |
-| 53997 | 13 | Rare, limited training signal |
-
-**Total**: 806 samples across 6 scrolls
-
-### Label Encoding
-- **0 = Background**: Air, non-papyrus material
-- **1 = Foreground**: Papyrus surface (recto layer, or recto+verso approximation)
-- **2 = Ignore**: Uncertain/unlabeled regions (excluded from loss and metrics)
-
-### Training Data Characteristics
-- **Preprocessed sizes**: Resized to 160³ or 256³ from original 320³
-- **Current baseline**: 160³ input (GPU memory constraint for T4/P100)
-- **Split strategy**: Sequential (front 80% train, back 20% val)
-- **Validation set**: 162 samples from all 6 scrolls (primarily 34117, 35360, 26010, with smaller contributions from 26002, 44430, 53997)
-
-### Data Evolution During Competition
-⚠️ **Important**: The competition organizers will release additional labeled data during the competition as their team semi-manually unwraps more papyrus. These new labels will be:
-- **Less curated** than the original training set
-- **Potentially noisy** (skip careful proofreading/refinement)
-- **Judgment required**: Evaluate quality before incorporating into training
-
-### Physical Properties
-- **Voxel spacing**: Variable per volume (recorded in metadata)
-- **Surface tolerance**: τ=2.0 in physical units (not voxels)
-- **Material**: Carbonized papyrus (high density contrast in CT)
-- **Geometry**: Tightly wound, compressed, sometimes touching adjacent layers
-
-## Training Configuration
-
-Hardcoded in `src/scripts/train.py`:
-
-| Config | Value | Purpose |
-|--------|-------|---------|
-| Model | SegResNetDS | Deep Supervision (dsdepth=3) |
-| Input Size | **160³** | 当前配置 |
-| Batch Size | 8 | Per-GPU batch |
-| Accumulate Grad | 1 | Effective batch = 64 (8卡) |
-| Learning Rate | 5e-4 | 8卡大batch适当降低 |
-| Weight Decay | 1e-4 | L2 regularization |
-| Precision | FP16-mixed | GPU acceleration |
-| Max Epochs | **12** | 快速测试配置 |
-| Early Stop Patience | **5 epochs** | 对应12 epoch训练 |
-| Warmup Epochs | **2** | 对应12 epoch训练 |
-| Gradient Clip | 1.0 (norm) | Prevent instability |
-| Optimizer | AdamW | |
-| Scheduler | Warmup (2 epochs) → CosineAnneal | |
-| Loss | DiceFocalLoss(γ=2.0, α=0.75) | Focal + Dice |
-| DDP | 8 GPUs | `ddp_find_unused_parameters_false` |
-
-**Model-specific parameters**:
-- SegResNetDS: `init_filters=32`, `dsdepth=3` (无 dropout_prob)
-
-**DataLoader settings**:
-- Num workers: 2 (DDP 环境下减少)
-- Prefetch factor: 4
-- Pin memory: True
-- Val ratio: 0.2 (20%)
-- Data dir: `npy_160_nearest`
-
-### Profiling System
-
-训练脚本包含逐步性能监控系统 (`StepProfiler` callback)，默认关闭:
-
-```python
-# train.py 配置
-ENABLE_PROFILING = False
-PROFILE_WARMUP_STEPS = 5   # 跳过前5步
-PROFILE_STEPS = 50         # 记录50步
-PROFILE_LOG_EVERY = 10     # 每10步输出
-PROFILE_DIR = "../logs/profile"
-```
-
-记录的指标:
-- 数据加载时间
-- 增强时间 (GPU)
-- 前向传播时间
-- 反向传播时间
-- 优化器步时间
-- GPU 显存使用
-
-## Current Experiment Status
-
-### 最新 Checkpoint
-```
-logs/segresnetds_patch160_f32_b4x8x1_0111_0624/checkpoints/
-```
-
-### 当前增强配置 (dataset.py)
-```python
-RandFlipd × 3 轴 (prob=0.5)
-RandRotated (±30°/±0.52rad, 各轴, prob=0.5)
-# RandRotate90d 当前关闭
-# CoarseDropout 当前关闭 (消融实验)
-RandShiftIntensityd (±0.1, prob=0.5)
-RandGaussianNoised (σ=0.01, prob=0.3)
-```
-
-### 实验历史 (按时间倒序)
-| Commit | 变更 | 备注 |
-|--------|------|------|
-| aa8674e | Remove D3D DCN | 移除可变形卷积，简化模型 |
-| f398a40 | 12 epochs, lr=5e-4 | 快速测试配置 |
-| 757bcb0 | Revert to SegResNetDS | 从 SwinUNETR 切回 |
-| 8014dc6 | +RandRotated(±30°), batch=4 | 恢复连续旋转增强 |
-| 5aab3f6 | Profiling + rotate90 | 启用性能监控 |
-| 37261c4 | DiceFocalLoss | 替代 TverskyLoss+DiceCE |
-
-### 验证集分析结论
-- **FP/FN 比例**: 约 3.7 (误检 > 漏检)
-- **VOI_merge ≈ VOI_split ≈ 1.4**: 桥接和断裂问题相当
-- **TopoScore 是瓶颈**: 0.16-0.25，SurfaceDice 已较好 (0.87+)
-- **最佳阈值**: 0.6 (Score=0.5629)
+- Deep Supervision 权重: `[1.0, 0.5, 0.25]`
 
 ## Inference Strategy
 
 ### 全图推理 (`inference.py`)
 - 下采样到 160³ → 模型推理 → 上采样回原始分辨率
-- 8-flip TTA (z, y, x 轴组合)
-- 双卡并行 (ThreadPoolExecutor)
-- 适用于: 快速推理，显存受限场景
+- 8-flip TTA
+- **Hysteresis Thresholding 默认开启**: `t_high=0.7, t_low=0.5`
+- 双卡并行 (可选)
 
-### 滑窗推理 (`scripts/inference_patch.py`)
-- 原始分辨率滑窗 (160³ patch, 50% overlap)
+### 滑窗推理 (`inference_patch.py`)
+- 原始分辨率滑窗 (192³ patch, 50% overlap)
 - 高斯加权融合
-- 2-flip TTA (原始 + flip x)
-- GPU 推理 + CPU 累加 (避免显存碎片)
-- 适用于: 高精度推理，Kaggle 提交
 
-**Configuration** (modify in script):
-- `USE_KAGGLE`: True for Kaggle paths, False for local
-- `USE_DUAL_GPU`: Enable/disable parallel processing
-- `TTA_ENABLED`: Enable/disable test-time augmentation
-- `THRESHOLD`: Binarization threshold (default 0.5)
-- `PATCH_BATCH_SIZE`: Batch size for patch inference (default 6 for T4)
+## Competition Metric
 
-## Key File Locations
-
-| File | Responsibility |
-|------|-----------------|
-| `scripts/train.py` | 160³ 全图训练 (Lightning) |
-| `scripts/train_patch.py` | Patch 训练 (nnUNet 风格) |
-| `scripts/inference.py` | 全图推理 (下采样 + TTA) |
-| `scripts/inference_patch.py` | 滑窗推理 (192³ patch, 高斯加权) |
-| `scripts/evaluate.py` | 验证集评估 (TopoScore, SurfaceDice, VOI) |
-| `scripts/evaluate_postprocess.py` | 后处理方法对比评估 |
-| `scripts/export_3d_view.py` | 导出 3D 可视化数据 |
-| `core/models.py` | Model factory (SegResNetDS, SegResNet, UNet, SwinUNETR, MedNeXt) |
-| `core/lightning_module.py` | PyTorch Lightning Module |
-| `core/callbacks.py` | Lightning Callbacks |
-| `data/dataset.py` | Dataset, DataModule, GPU augmentation pipeline |
-| `data/patch_dataset.py` | Patch Dataset (nnUNet 风格采样) |
-| `data/patch_datamodule.py` | Patch DataModule |
-| `data/augmentations.py` | GPU 增强配置 |
-| `losses/dice_focal.py` | DiceFocalLoss (当前使用) |
-| `core/metrics.py` | Parallel Dice/Surface Dice computation (EDT) |
-| `data/preprocess.py` | Volume resizing, distance map computation |
-
-## Input/Output Specification
-
-**Model I/O**:
-- Input: `(B, 1, D, H, W)` - single channel CT volume, float32, range [0, 1]
-- Output at training: list of 3 tensors from SegResNetDS `[(B,2,160,160,160), (B,2,80,80,80), (B,2,40,40,40)]`
-- Output at inference: Full-resolution tensor used `(B, 2, 160, 160, 160)` logits
-
-**Label encoding**:
-- 0: Background
-- 1: Foreground (scroll surface)
-- 2: Ignore (unlabeled, excluded from loss)
-
-**Data types**:
-- Images: float16 during loading, float32 for model
-- Labels: uint8 during transfer, long for loss computation
-
-## Optimization Patterns
-
-1. **Memory**: FP16 tensors, gradient checkpointing, batch accumulation
-2. **Speed**: GPU augmentation, parallel metrics, dual-GPU inference, matmul precision=medium
-3. **Stability**: Warmup scheduler, gradient clipping, early stopping
-4. **Accuracy**: Aggressive augmentation, combined loss, TTA
-
-## Common Development Workflows
-
-### Run full evaluation with all metrics
-```bash
-cd src/scripts
-python evaluate.py
-```
-Computes TopoScore, SurfaceDice@τ, VOI, and Dice on validation set.
-
-### Search for optimal post-processing parameters
-```bash
-cd src/scripts
-python postprocess_eval.py
-```
-Grid search over `rm_small` and `opening_iter` configurations.
-
-### Experiment with new augmentation
-1. Modify `_get_train_transforms()` in `src/data/dataset.py`
-2. Train with `python train.py --name aug_experiment --offline`
-3. Evaluate with `python evaluate.py`
-
-### Try different model
-1. Change `MODEL_NAME` in `src/scripts/train.py` to "segresnet", "unet", or "swinunetr"
-2. Adjust `INIT_FILTERS` if needed
-3. Train and compare metrics via `evaluate.py`
-
-### Debug training issues
-1. Use `--debug` flag to run 2 batches only
-2. Check logs in `logs/` directory
-
-## Submission Format
+**Final Score** = 0.30 × TopoScore + 0.35 × SurfaceDice@τ + 0.35 × VOI_score
 
 ```python
-import tifffile, zipfile
-
-# Save predictions as TIFF (must match source dimensions and dtype)
-tifffile.imwrite(f'{vol_id}.tif', mask.astype(np.uint8))
-
-# Create submission zip (only filenames, no directory structure)
-with zipfile.ZipFile('submission.zip', 'w', zipfile.ZIP_DEFLATED) as zf:
-    for f in pred_files:
-        zf.write(f, f.name)  # Only filename, no directory
+from topometrics import compute_leaderboard_score
+report = compute_leaderboard_score(predictions, labels, ignore_label=2, surface_tolerance=2.0, voi_alpha=0.3)
 ```
 
-### Submission Requirements
-- **Format**: Single `submission.zip` containing one `.tif` per test image
-- **Naming**: Each mask named `[image_id].tif`
-- **Dimensions**: Must match source image exactly
-- **Data type**: Same as training masks (uint8)
-- **Kaggle limits**:
-  - GPU/CPU Notebook: ≤9 hours runtime
-  - Internet access: Disabled
-  - External data: Pre-trained models allowed if freely & publicly available
-  - Submission file: Must be named `submission.zip`
+| Metric | Weight | Measures |
+|--------|--------|----------|
+| TopoScore | 30% | Betti number matching (topology) |
+| SurfaceDice@τ | 35% | Surface proximity (±2 voxels tolerance) |
+| VOI_score | 35% | Split/merge errors in connected components |
 
-### Scoring Time
-⚠️ Metric computation is computationally expensive - scoring may take **several hours** to complete due to:
-- Surface distance computation (EDT on 3D volumes)
-- Connected component analysis (26-connectivity)
-- Betti number matching (persistent homology)
-- Average over all test volumes
+## Training Configuration
 
-## Architecture Details & Implementation Notes
+硬编码在 `src/scripts/train.py`:
 
-### SegResNetDS Multi-Output Handling
+| Config | Value |
+|--------|-------|
+| Model | SegResNetDS (init_filters=32, dsdepth=3) |
+| Input Size | 160³ |
+| Batch Size | 8 (per GPU) |
+| Learning Rate | 5e-4 |
+| Max Epochs | 12 |
+| Early Stop | patience=5 |
+| Warmup | 2 epochs |
+| DDP | 8 GPUs |
 
-**Training Mode**:
-- Model returns `list[3]` of logits at different scales: `[160³, 80³, 40³]`
-- Loss computed at each scale with weights: `[1.0, 0.5, 0.25]`
-- Labels downsampled to match each scale: `interpolate(..., scale_factor=1/2, mode='nearest')`
-- **Implementation** (`src/scripts/train.py:training_step`):
-  ```python
-  outputs = self(images)  # Returns list[3]
-  if isinstance(outputs, list):
-      for i, logits in enumerate(outputs):
-          # Downsample labels if i > 0
-          # Compute loss at each scale
-  ```
+## Dataset
 
-**Inference Mode**:
-- Model can run in `.train()` mode to get all 3 outputs for analysis
-- Model can run in `.eval()` mode to get single output (default, more efficient)
-- **Inference** uses full-resolution output only: `logits[0]` for standard inference
+**Raw**: `data/raw/` - TIF files (320³)
+**Preprocessed**: `data/npy_160_nearest/` - NPY files (160³)
 
-### Evaluation Workflow
+- **Image**: `(1, 160, 160, 160)`, float16, range `[0.0, 1.0]`
+- **Label**: `(1, 160, 160, 160)`, uint8, values `{0, 1, 2}`
+- **0**: Background, **1**: Foreground (papyrus), **2**: Ignore
 
-**Two main evaluation scripts**:
+| scroll_id | Count | Notes |
+|-----------|-------|-------|
+| 34117 | 382 | ~49% unlabeled |
+| 35360 | 176 | Mixed quality |
+| 26010 | 130 | Medium quality |
+| 26002 | 88 | Fully labeled, clean |
+| 44430 | 17 | Rare |
+| 53997 | 13 | Rare |
 
-1. **`evaluate.py`** - Single-pass validation
-   - Loads checkpoint, runs inference on validation set
-   - Computes all metrics: Dice, TopoScore, SurfaceDice@τ, VOI
-   - Single `THRESHOLD` value (0.6 default)
-   - Output: Summary of average metrics
-   - **Use for**: Quick validation of model performance
+## 常见编码错误
 
-2. **`postprocess_eval.py`** - Post-processing parameter search
-   - Tests baseline + 5 post-processing configs
-   - Configs: rm_small (100, 500), opening (1, 2), combinations
-   - Output: CSV with per-config metrics, best config summary
-   - **Use for**: Finding optimal post-processing (can improve VOI/TopoScore)
-
-**Recommended workflow**:
-```
-1. Train model → checkpoint.ckpt
-2. Run evaluate.py → baseline metrics
-3. Run postprocess_eval.py → best post-processing params
-4. Use best config in inference.py for submission
-```
-
-### Inference Handling of SegResNetDS
-
-All inference scripts (`evaluate.py`, `postprocess_eval.py`, `inference.py`) handle SegResNetDS properly:
-```python
-logits = model(batch)
-if isinstance(logits, list):
-    logits = logits[0]  # Take full-resolution output
-prob = torch.softmax(logits, dim=1)[:, 1]
-```
-
-This pattern ensures compatibility with both SegResNet and SegResNetDS.
-
-### Post-Processing in Inference
-
-**`inference.py` includes**:
-- `POSTPROCESS_RM_SMALL=True`, `POSTPROCESS_MIN_SIZE=100` (default)
-- Removes 26-connected components < 100 voxels after thresholding
-- Applied at model output resolution (160³) before upsampling to original
-- **To disable**: Set `POSTPROCESS_RM_SMALL=False` in script
-
-**How it works**:
-```
-1. Model inference → probabilities
-2. Threshold at 0.5 → binary mask
-3. Remove small components (< 100 voxels)
-4. Upsample to original volume size (nearest neighbor)
-5. Save as TIFF
-```
-
-## Important Notes & Common Pitfalls
-
-### 常见编码错误 (Claude 易犯)
-
-#### 1. 模型构建
-```python
-# ❌ 错误: create_model 不存在
-from core.models import create_model
-
-# ✅ 正确: 直接用 MONAI 或参考 inference.py 的 build_model
-from monai.networks.nets import SegResNetDS
-model = SegResNetDS(
-    spatial_dims=3,
-    in_channels=1,
-    out_channels=2,
-    init_filters=32,
-    dsdepth=3,
-)
-
-# ❌ 错误: SegResNetDS 没有 dropout_prob 参数
-model = SegResNetDS(..., dropout_prob=0.2)  # TypeError
-
-# ✅ 正确: SegResNet 有 dropout_prob，SegResNetDS 没有
-```
-
-#### 2. 数据维度处理
+### 1. 数据维度
 ```python
 # 数据格式: (1, 160, 160, 160) 带 channel 维度
 
-# ❌ 错误: 直接用于可视化
+# ❌ 错误
 image = np.load("xxx.npy")  # (1, 160, 160, 160)
-plt.imshow(image[80])  # TypeError: Invalid shape
+plt.imshow(image[80])  # Invalid shape
 
-# ✅ 正确: squeeze channel 维度
-image = np.load("xxx.npy")
-if image.ndim == 4:
-    image = image[0]  # (160, 160, 160)
+# ✅ 正确
+image = np.load("xxx.npy")[0]  # squeeze channel
 plt.imshow(image[80])
-
-# ⚠️ 注意: MONAI transforms 需要 channel 维度，可视化不需要
 ```
 
-#### 3. Checkpoint 路径
+### 2. SegResNetDS 输出
 ```python
-# ❌ 错误: 假设旧路径存在
-CHECKPOINT = "/root/.../epoch_170_dice_0.7556.ckpt"
+# ❌ 错误: 直接用 outputs
+logits = model(x)
+prob = torch.softmax(logits, dim=1)  # Error if outputs is list
 
-# ✅ 正确: 先确认路径，或让用户指定
-# 当前最新: logs/segresnetds_dicefocal_160_0102_1117/checkpoints/
+# ✅ 正确: 检查是否为 list
+logits = model(x)
+if isinstance(logits, list):
+    logits = logits[0]
+prob = torch.softmax(logits, dim=1)[:, 1]
 ```
 
-#### 4. 验证集样本 ID
+### 3. 模型参数
 ```python
-# ❌ 错误: 假设样本 ID 格式为 "scroll_id_xxxxx"
-sample_id = "26002_00039"
+# ❌ 错误: SegResNetDS 没有 dropout_prob
+model = SegResNetDS(..., dropout_prob=0.2)
 
-# ✅ 正确: 样本 ID 是纯数字
-sample_id = "1004283650"  # 从 train.csv 的 id 列获取
+# ✅ 正确
+model = SegResNetDS(spatial_dims=3, in_channels=1, out_channels=2, init_filters=32, dsdepth=3)
 ```
 
-#### 5. 显存占用时推理
-```python
-# ❌ 错误: 训练时显存被占用，直接跑大 batch 推理
-model.eval()
-for batch in dataloader:  # 可能 OOM
-
-# ✅ 正确: batch=1 逐个推理，及时清理
-for sample in samples:
-    with torch.no_grad():
-        pred = model(sample.unsqueeze(0))
-    torch.cuda.empty_cache()  # 释放显存
-```
-
-#### 6. 上采样分辨率
-```python
-# ❌ 错误: 直接 zoom 到 320 假设原始都是 320³
-pred_320 = zoom(pred_160, 2.0, order=0)
-
-# ✅ 正确: 根据实际原始尺寸计算 scale
-raw_shape = tifffile.imread(raw_path).shape  # 可能是 (320,320,320) 或其他
-scale = raw_shape[0] / pred.shape[0]
-pred_full = zoom(pred, scale, order=0)
-```
-
-#### 7. MONAI transforms spatial_axes
+### 4. MONAI transforms spatial_axes
 ```python
 # 数据格式: (C, D, H, W) = (C, Z, Y, X)
+# xy 平面 = spatial_axes (1, 2) = (Y, X)
 
-# ❌ 错误: 混淆 spatial_axes
-MT.RandRotate90d(..., spatial_axes=(0, 1))  # 这是 Z-Y 平面，不是 xy
+# ❌ 混淆
+MT.RandRotate90d(..., spatial_axes=(0, 1))  # Z-Y 平面
 
-# ✅ 正确: xy 平面 = (1, 2) = (Y, X)，绕 Z 轴旋转
-MT.RandRotate90d(..., spatial_axes=(1, 2))  # xy 平面内旋转
+# ✅ 正确: xy 平面内旋转
+MT.RandRotate90d(..., spatial_axes=(1, 2))
 ```
 
-### GPU 显存注意事项
+## 用户偏好
 
-| 操作 | 显存占用 | 建议 |
-|------|---------|------|
-| 训练 batch=3 | ~20 GB | RTX 4090 可用 |
-| 推理 batch=1 | ~8 GB | 训练时可同时跑 |
-| 推理 batch=4 | ~16 GB | 需单独 GPU |
-| TTA (8 flip) | ~10 GB | 逐个 flip 处理 |
-
-**训练时跑推理脚本**: 必须 `batch=1` 并加 `torch.cuda.empty_cache()`
-
-### Data Types & Shapes
-
-- **Images during loading**: float16 → float32 on GPU
-- **Labels during loading**: uint8 → long for loss computation
-- **Deep Supervision labels**: Must keep dim=1 for interpolation: `(B, 1, D, H, W)` not `(B, D, H, W)`
-  - **Error to avoid**: `.squeeze(1)` before loss computation with DS
-  - **Correct**: Keep `(B, 1, D, H, W)` format, let loss handle it
-
-### Model Selection
-
-- **SegResNetDS** (current): Best gradient flow, faster convergence, limits topology improvement
-- **SegResNet**: If memory is tight (saves ~20% VRAM vs SegResNetDS)
-- **SwinUNETR**: If Transformer features help (requires more VRAM, slower training)
-
-### Augmentation Sensitivity
-
-- **CoarseDropout**: 20 holes × 24³ for 160³ input (≈3.2% average dropout)
-  - Too aggressive (>20% dropout): Model under-learns surface connectivity
-  - Too conservative (<2% dropout): No benefit from occlusion augmentation
-- **Rotation ±30°**: Important for view invariance, no erosion/dilation (preserves topology)
-
-### Metric Interpretation
-
-| Metric | What it measures | Sensitive to |
-|--------|------------------|--------------|
-| **Dice** | Pixel-level overlap | All errors equally |
-| **SurfaceDice@τ** | Surface proximity (±2 voxel tolerance) | Boundary misplacement |
-| **VOI_score** | Component correctness (splits/merges) | Bridges, internal splits |
-| **TopoScore** | Topological features (Betti numbers) | Fundamental topology changes |
-
-**Typical order of importance for Vesuvius**: TopoScore > VOI > SurfaceDice > Dice
-
-### Checkpoint Selection
-
-- Latest checkpoint may not be best (training continues past optimal point)
-- Early Stopping with patience=20 should stop at good point
-- Check `logs/segresnetds_160_ds3_*/checkpoints/` for all saved checkpoints
-- Best validation Dice usually correlates with good topological metrics
-
-## Dependencies
-
-**Core**: `pytorch_lightning`, `monai`, `torch`, `numpy`, `scipy`, `tifffile`, `wandb`
-**Metrics**: `edt`, `surface-distance`, `topometrics` (install from `metrics/topological-metrics-kaggle`)
-**System**: GPU with CUDA, 24+ GB VRAM (RTX 4090), 8+ CPU cores
-
-## 用户偏好与约定
-
-### 代码风格
 - **禁止自行运行长耗时程序** - 写好脚本让用户执行
 - **硬编码配置** - 不使用命令行参数，直接修改脚本内常量
-- **中文交流** - 所有解释和讨论使用中文
-
-### Git 操作
-- **Push 前启用网络加速** - 执行 `source /etc/network_turbo` 后再 `git push`
-
-### 脚本编写约定
-```python
-# 配置区放在文件开头，大写常量
-CHECKPOINT = "/root/lanyun-tmp/kaggle/logs/xxx/checkpoints/xxx.ckpt"
-DATA_DIR = Path("/root/lanyun-tmp/kaggle/data/npy_160")
-THRESHOLD = 0.5
-DEVICE = "cuda"
-
-# 输出目录统一放在 visualizations/ 或 export_*/
-OUT_DIR = Path("/root/lanyun-tmp/kaggle/visualizations/xxx")
-```
+- **中文交流**
 
 ### 路径约定
 ```
 /root/lanyun-tmp/kaggle/
 ├── data/
 │   ├── raw/              # 原始 TIF (320³)
-│   ├── npy_160/          # 预处理 NPY (160³, bilinear)
-│   ├── npy_160_nearest/  # 预处理 NPY (160³, nearest, 当前使用)
-│   └── npy_fullres/      # 全分辨率 NPY
+│   ├── npy_160_nearest/  # 预处理 NPY (160³, 当前使用)
+│   ├── npy_fullres/      # 全分辨率 NPY
+│   └── ash2txt/          # ash2txt 数据
 ├── logs/                 # 训练日志和 checkpoints
 ├── src/scripts/          # 所有脚本
-├── visualizations/       # 可视化输出
-└── export_*/             # 导出文件
+└── visualizations/       # 可视化输出
 ```
+
+### Git 操作
+- Push 前执行 `source /etc/network_turbo`
+
+## Dependencies
+
+**Core**: `pytorch_lightning`, `monai`, `torch`, `numpy`, `scipy`, `tifffile`, `wandb`
+**Metrics**: `edt`, `surface-distance`, `topometrics` (from `metrics/topological-metrics-kaggle`)
