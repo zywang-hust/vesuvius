@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-ash2txt 后处理脚本 v2
+ash2txt 后处理脚本 v3
 
-1. 清理软连接和垃圾数据
-2. 重建干净的 Kaggle CSV（从实际文件扫描）
+1. 彻底清理 raw 目录（删除非原始 Kaggle 文件）
+2. 重建 train.csv（从现有 Kaggle 文件扫描）
 3. 复制 ash2txt 文件
-4. 合并 CSV
-5. 验证
+4. 验证
+
+注意：原始 Kaggle 文件 ID 范围在 100_000_000 以下
 """
 
 import re
@@ -15,7 +16,6 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
-import tifffile
 from tqdm import tqdm
 
 # ==================== 配置 ====================
@@ -32,14 +32,17 @@ RAW_IMAGES = RAW_DIR / "train_images"
 RAW_LABELS = RAW_DIR / "train_labels"
 RAW_CSV = RAW_DIR / "train.csv"
 
-# Kaggle scroll_ids (原始比赛数据)
-KAGGLE_SCROLL_IDS = {26002, 26010, 34117, 35360, 44430, 53997}
+# 原始 Kaggle 文件 ID 阈值（低于此值的是 Kaggle 原始数据）
+KAGGLE_ID_THRESHOLD = 100_000_000
 
 # ash2txt ID 起始
 ASH2TXT_ID_START = 2_000_000_001
 
 # 并行线程数
 NUM_WORKERS = 16
+
+# scroll_id 映射表（从原始 train.csv 提取，如果不存在则设为 0）
+# 这个需要用户确认或从原始数据获取
 # =============================================
 
 
@@ -61,47 +64,54 @@ def get_base_name(filename: str) -> str:
     return re.sub(r'_0000\.tif$', '.tif', filename)
 
 
-def get_scroll_id_from_tif(tif_path: Path) -> int:
-    """从 tif 文件的 ImageDescription 读取 scroll_id"""
-    try:
-        with tifffile.TiffFile(tif_path) as tif:
-            desc = tif.pages[0].description
-            if desc:
-                match = re.search(r'"scroll_id":\s*(\d+)', desc)
-                if match:
-                    return int(match.group(1))
-    except:
-        pass
-    return None
-
-
 def step1_clean():
-    """清理软连接和垃圾文件"""
+    """彻底清理 raw 目录"""
     print("=" * 60)
-    print("Step 1: 清理")
+    print("Step 1: 彻底清理")
     print("=" * 60)
 
     # 清理软连接
-    removed_img = 0
-    removed_lbl = 0
+    removed_symlinks = 0
+    removed_garbage = 0
 
-    for f in RAW_IMAGES.iterdir():
+    for f in list(RAW_IMAGES.glob("*.tif")):
         if f.is_symlink():
             f.unlink()
-            removed_img += 1
+            removed_symlinks += 1
+        else:
+            # 删除非原始 Kaggle 文件（ID >= 阈值）
+            try:
+                vol_id = int(f.stem)
+                if vol_id >= KAGGLE_ID_THRESHOLD:
+                    f.unlink()
+                    # 同时删除对应的 label
+                    lbl = RAW_LABELS / f.name
+                    if lbl.exists():
+                        lbl.unlink()
+                    removed_garbage += 1
+            except ValueError:
+                pass
 
-    for f in RAW_LABELS.iterdir():
+    for f in list(RAW_LABELS.glob("*.tif")):
         if f.is_symlink():
             f.unlink()
-            removed_lbl += 1
+            removed_symlinks += 1
+        else:
+            try:
+                vol_id = int(f.stem)
+                if vol_id >= KAGGLE_ID_THRESHOLD:
+                    f.unlink()
+                    removed_garbage += 1
+            except ValueError:
+                pass
 
-    print(f"  删除 images 软连接: {removed_img}")
-    print(f"  删除 labels 软连接: {removed_lbl}")
+    print(f"  删除软连接: {removed_symlinks}")
+    print(f"  删除垃圾文件: {removed_garbage}")
 
-    # 清理 ash2txt 中的 .aria2 文件
+    # 清理 ash2txt 中的 .aria2
     aria2_files = list(ASH2TXT_IMAGES.glob("*.aria2")) + list(ASH2TXT_LABELS.glob("*.aria2"))
     if aria2_files:
-        print(f"  清理 .aria2 文件: {len(aria2_files)}")
+        print(f"  清理 .aria2: {len(aria2_files)}")
         for f in aria2_files:
             f.unlink()
             incomplete = f.with_suffix('')
@@ -109,37 +119,55 @@ def step1_clean():
                 incomplete.unlink()
 
 
-def step2_rebuild_kaggle_csv():
-    """从实际文件重建 Kaggle CSV"""
+def step2_scan_kaggle():
+    """扫描剩余的 Kaggle 文件"""
     print("=" * 60)
-    print("Step 2: 重建 Kaggle CSV")
+    print("Step 2: 扫描 Kaggle 文件")
     print("=" * 60)
 
-    # 扫描 train_images 中的真实文件（非软连接）
-    real_files = [f for f in RAW_IMAGES.glob("*.tif") if not f.is_symlink()]
-    print(f"  扫描到真实文件: {len(real_files)}")
+    # 扫描真实文件
+    img_files = [f for f in RAW_IMAGES.glob("*.tif") if not f.is_symlink()]
+    lbl_files = [f for f in RAW_LABELS.glob("*.tif") if not f.is_symlink()]
 
-    # 读取每个文件的 scroll_id
+    img_ids = {int(f.stem) for f in img_files}
+    lbl_ids = {int(f.stem) for f in lbl_files}
+
+    # 只保留同时有 image 和 label 的
+    valid_ids = img_ids & lbl_ids
+    print(f"  images: {len(img_ids)}")
+    print(f"  labels: {len(lbl_ids)}")
+    print(f"  有效 (image+label): {len(valid_ids)}")
+
+    # 尝试从现有 CSV 读取 scroll_id 映射
+    scroll_map = {}
+    if RAW_CSV.exists():
+        try:
+            old_df = pd.read_csv(RAW_CSV)
+            for _, row in old_df.iterrows():
+                vid = row['id']
+                if vid in valid_ids and vid < KAGGLE_ID_THRESHOLD:
+                    scroll_map[vid] = row.get('scroll_id', 0)
+        except:
+            pass
+
+    print(f"  从旧 CSV 恢复 scroll_id: {len(scroll_map)}")
+
+    # 构建 Kaggle DataFrame
     records = []
-    for f in tqdm(real_files, desc="  读取 scroll_id"):
-        vol_id = int(f.stem)
-        scroll_id = get_scroll_id_from_tif(f)
-
-        if scroll_id is None:
-            print(f"    警告: {f.name} 无法读取 scroll_id")
-            continue
-
-        # 只保留 Kaggle scroll_id
-        if scroll_id in KAGGLE_SCROLL_IDS:
-            records.append({'id': vol_id, 'scroll_id': scroll_id})
+    for vid in sorted(valid_ids):
+        if vid < KAGGLE_ID_THRESHOLD:
+            records.append({
+                'id': vid,
+                'scroll_id': scroll_map.get(vid, 0)  # 默认 0
+            })
 
     kaggle_df = pd.DataFrame(records)
     print(f"  Kaggle 样本: {len(kaggle_df)}")
 
-    # 按 scroll_id 统计
-    print("  scroll_id 分布:")
-    for sid, count in kaggle_df['scroll_id'].value_counts().sort_index().items():
-        print(f"    {sid}: {count}")
+    if len(kaggle_df) > 0:
+        print("  scroll_id 分布:")
+        for sid, count in kaggle_df['scroll_id'].value_counts().sort_index().items():
+            print(f"    {sid}: {count}")
 
     return kaggle_df
 
@@ -265,7 +293,7 @@ if __name__ == "__main__":
     print()
 
     step1_clean()
-    kaggle_df = step2_rebuild_kaggle_csv()
+    kaggle_df = step2_scan_kaggle()
     ash2txt_df = step3_copy_ash2txt()
     step4_merge_csv(kaggle_df, ash2txt_df)
     step5_verify()
