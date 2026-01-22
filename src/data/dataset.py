@@ -4,12 +4,12 @@ Dataset for Vesuvius Challenge
 关键特点:
 1. 增强在 DataLoader worker (CPU) 中执行，提升吞吐
 2. Lightning transfer_batch_to_device 只做 H2D
-3. 增强配置: Flip×3 + RandRotated(±30°) + ShiftIntensity + GaussianNoise
+3. 数据划分：分层+空间分离（各 scroll 比例均匀，无空间泄露）
 """
 
 import os
 from pathlib import Path
-from typing import List, Tuple, Optional
+from typing import List, Optional
 
 import numpy as np
 import time
@@ -54,40 +54,87 @@ class VesuviusDataset(Dataset):
         return image_t, label_t, frag_id
 
 
-def split_sequential(data_dir: str, val_ratio: float = 0.2):
-    """按顺序划分: 前 80% train, 后 20% val"""
-    data_dir = Path(data_dir)
-
+def _find_csv(data_dir: Path) -> Path:
+    """查找 train.csv 文件"""
     csv_path = data_dir / "train.csv"
     if not csv_path.exists():
         csv_path = data_dir.parent / "raw" / "train.csv"
-
+    if not csv_path.exists():
+        csv_path = data_dir.parent.parent / "raw" / "train.csv"
     if not csv_path.exists():
         raise FileNotFoundError(
-            f"train.csv not found in {data_dir} or {data_dir.parent}/raw"
+            f"train.csv not found in {data_dir} or parent directories"
         )
+    return csv_path
 
+
+def split_data(data_dir: str, val_ratio: float = 0.2):
+    """
+    分层 + 空间分离划分
+
+    策略:
+    1. 按 scroll_id 分层：确保每个 scroll 在 train/val 中比例相同
+    2. 空间分离：每个 scroll 内按 ID 排序，取后 val_ratio 作为验证集
+
+    优点:
+    - 各 scroll 比例均匀
+    - 无空间泄露（训练/验证 ID 范围不重叠）
+
+    Args:
+        data_dir: 数据目录（包含 images/ 和 labels/ 子目录）
+        val_ratio: 验证集比例
+
+    Returns:
+        (train_images, train_labels, val_images, val_labels)
+    """
+    data_dir = Path(data_dir)
+    csv_path = _find_csv(data_dir)
     df = pd.read_csv(csv_path)
 
-    all_images, all_labels = [], []
+    # 过滤出实际存在的文件
+    existing_ids = []
     for _, row in df.iterrows():
         vol_id = row["id"]
-        img_path = str(data_dir / "images" / f"{vol_id}.npy")
-        lbl_path = str(data_dir / "labels" / f"{vol_id}.npy")
+        img_path = data_dir / "images" / f"{vol_id}.npy"
+        if img_path.exists():
+            existing_ids.append(vol_id)
 
-        if os.path.exists(img_path):
-            all_images.append(img_path)
-            all_labels.append(lbl_path)
+    df = df[df["id"].isin(existing_ids)].copy()
 
-    train_size = int(len(all_images) * (1 - val_ratio))
+    train_images, train_labels = [], []
+    val_images, val_labels = [], []
 
-    print(f"Sequential split: Train={train_size}, Val={len(all_images) - train_size}")
-    return (
-        all_images[:train_size],
-        all_labels[:train_size],
-        all_images[train_size:],
-        all_labels[train_size:],
-    )
+    # 按 scroll_id 分组处理
+    scroll_stats = []
+    for scroll_id in sorted(df["scroll_id"].unique()):
+        # 该 scroll 的所有样本，按 ID 排序（空间顺序）
+        sub = df[df["scroll_id"] == scroll_id].sort_values("id")
+        ids = sub["id"].tolist()
+
+        # 后 val_ratio 作为验证集
+        val_size = max(1, int(len(ids) * val_ratio))
+        train_ids = ids[:-val_size]
+        val_ids = ids[-val_size:]
+
+        # 构建路径
+        for vol_id in train_ids:
+            train_images.append(str(data_dir / "images" / f"{vol_id}.npy"))
+            train_labels.append(str(data_dir / "labels" / f"{vol_id}.npy"))
+
+        for vol_id in val_ids:
+            val_images.append(str(data_dir / "images" / f"{vol_id}.npy"))
+            val_labels.append(str(data_dir / "labels" / f"{vol_id}.npy"))
+
+        scroll_stats.append((scroll_id, len(train_ids), len(val_ids)))
+
+    # 打印统计信息
+    print(f"Data split: Train={len(train_images)}, Val={len(val_images)}")
+    print("  Per-scroll distribution:")
+    for scroll_id, n_train, n_val in scroll_stats:
+        total = n_train + n_val
+        print(f"    {scroll_id}: {n_train:3d} train + {n_val:2d} val = {total:3d} total")
+
+    return train_images, train_labels, val_images, val_labels
 
 
 class VesuviusDataModule(pl.LightningDataModule):
@@ -126,8 +173,6 @@ class VesuviusDataModule(pl.LightningDataModule):
                 MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=0),
                 MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=1),
                 MT.RandFlipd(keys=keys, prob=0.5, spatial_axis=2),
-                # [关闭] RandRotate90d
-                # MT.RandRotate90d(keys=keys, prob=0.5, spatial_axes=(1, 2)),
                 MT.RandRotated(
                     keys=keys,
                     range_x=0.52,
@@ -137,11 +182,6 @@ class VesuviusDataModule(pl.LightningDataModule):
                     mode=["bilinear", "nearest"],
                     padding_mode="zeros",
                 ),
-                # [消融实验] 暂时关闭 CoarseDropout
-                # MT.RandCoarseDropoutd(
-                #     keys=["image"], holes=20, spatial_size=(24, 24, 24),
-                #     dropout_holes=True, fill_value=0, prob=0.5,
-                # ),
                 MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
                 MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
             ],
@@ -149,7 +189,7 @@ class VesuviusDataModule(pl.LightningDataModule):
         )
 
     def setup(self, stage=None):
-        train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(
+        train_imgs, train_lbls, val_imgs, val_lbls = split_data(
             self.data_dir, val_ratio=self.val_ratio
         )
         self.train_dataset = VesuviusDataset(
@@ -212,22 +252,25 @@ class VesuviusDataModule(pl.LightningDataModule):
 
 if __name__ == "__main__":
     print("Testing VesuviusDataset...")
+    print()
 
     data_dir = "../../data/npy_160_nearest"
-    train_imgs, train_lbls, val_imgs, val_lbls = split_sequential(data_dir)
 
+    # 测试数据划分
+    print("=" * 60)
+    train_imgs, train_lbls, val_imgs, val_lbls = split_data(data_dir)
+    print()
+
+    # 测试 Dataset
     train_ds = VesuviusDataset(train_imgs, train_lbls)
     print(f"Train dataset size: {len(train_ds)}")
 
     image, label, frag_id = train_ds[0]
     print(f"Sample: {frag_id}")
-    print(
-        f"  Image: {image.shape}, {image.dtype}, range=[{image.min():.3f}, {image.max():.3f}]"
-    )
-    print(
-        f"  Label: {label.shape}, {label.dtype}, unique={torch.unique(label).tolist()}"
-    )
+    print(f"  Image: {image.shape}, {image.dtype}, range=[{image.min():.3f}, {image.max():.3f}]")
+    print(f"  Label: {label.shape}, {label.dtype}, unique={torch.unique(label).tolist()}")
 
+    # 测试 DataModule
     print("\nTesting DataModule...")
     dm = VesuviusDataModule(data_dir, batch_size=2)
     dm.setup()
