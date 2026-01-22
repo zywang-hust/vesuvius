@@ -6,13 +6,15 @@
 - Patch训练 (train_patch.py)
 - Deep Supervision
 - DDP训练
+
+学习率策略: Warmup + PolyLR (nnUNet 风格)
 """
 
 import torch
 import torch.nn as nn
 import pytorch_lightning as pl
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
+from torch.optim.lr_scheduler import LambdaLR, SequentialLR
 
 
 class VesuviusSegmentationModule(pl.LightningModule):
@@ -27,7 +29,8 @@ class VesuviusSegmentationModule(pl.LightningModule):
         weight_decay: 权重衰减
         max_epochs: 最大训练轮数
         warmup_epochs: Warmup轮数
-        eta_min: CosineAnnealing 最小学习率
+        eta_min: 最小学习率
+        poly_power: PolyLR 的 power 参数 (default: 0.9, nnUNet 默认)
         ignore_label: 忽略的标签值 (default: 2)
     """
 
@@ -40,7 +43,8 @@ class VesuviusSegmentationModule(pl.LightningModule):
         weight_decay: float = 1e-4,
         max_epochs: int = 200,
         warmup_epochs: int = 10,
-        eta_min: float = 5e-6,
+        eta_min: float = 1e-5,
+        poly_power: float = 0.9,
         ignore_label: int = 2,
     ):
         super().__init__()
@@ -203,18 +207,30 @@ class VesuviusSegmentationModule(pl.LightningModule):
             weight_decay=self.hparams.weight_decay,
         )
 
-        warmup_scheduler = LambdaLR(
-            optimizer,
-            lr_lambda=lambda epoch: min(1.0, (epoch + 1) / self.hparams.warmup_epochs)
-        )
-        cosine_scheduler = CosineAnnealingLR(
-            optimizer,
-            T_max=max(1, self.hparams.max_epochs - self.hparams.warmup_epochs),
-            eta_min=self.hparams.eta_min,
-        )
+        # Warmup: 线性增长到 base_lr
+        def warmup_lambda(epoch):
+            if self.hparams.warmup_epochs <= 0:
+                return 1.0
+            return min(1.0, (epoch + 1) / self.hparams.warmup_epochs)
+
+        warmup_scheduler = LambdaLR(optimizer, lr_lambda=warmup_lambda)
+
+        # PolyLR: lr = base_lr * (1 - epoch/max_epochs)^power
+        # 比 CosineAnnealing 衰减更平缓，后期学习率更高
+        poly_epochs = max(1, self.hparams.max_epochs - self.hparams.warmup_epochs)
+        eta_min_ratio = self.hparams.eta_min / self.hparams.lr
+
+        def poly_lambda(epoch):
+            # epoch 是相对于 poly 阶段的 epoch（从 0 开始）
+            progress = epoch / poly_epochs
+            poly_factor = (1 - progress) ** self.hparams.poly_power
+            return max(eta_min_ratio, poly_factor)
+
+        poly_scheduler = LambdaLR(optimizer, lr_lambda=poly_lambda)
+
         scheduler = SequentialLR(
             optimizer,
-            schedulers=[warmup_scheduler, cosine_scheduler],
+            schedulers=[warmup_scheduler, poly_scheduler],
             milestones=[self.hparams.warmup_epochs],
         )
 

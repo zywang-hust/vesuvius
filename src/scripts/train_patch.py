@@ -160,7 +160,7 @@ def main():
         weight_decay=WEIGHT_DECAY,
         max_epochs=NUM_EPOCHS,
         warmup_epochs=WARMUP_EPOCHS,
-        eta_min=1e-7,
+        eta_min=1e-5,
         ignore_label=IGNORE_LABEL,
     )
 

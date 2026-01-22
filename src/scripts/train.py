@@ -44,7 +44,7 @@ LEARNING_RATE = 5e-4  # 8卡大batch适当降低
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 20  # 12 epoch 对应
+WARMUP_EPOCHS = 10  # 5% warmup
 ACCUMULATE_GRAD_BATCHES = 1
 BATCH_SIZE = 12
 
@@ -143,7 +143,7 @@ def main():
         weight_decay=WEIGHT_DECAY,
         max_epochs=MAX_EPOCHS,
         warmup_epochs=WARMUP_EPOCHS,
-        eta_min=5e-6,
+        eta_min=1e-5,
         ignore_label=IGNORE_LABEL,
     )
 
