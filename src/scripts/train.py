@@ -39,17 +39,17 @@ from data.dataset import VesuviusDataModule
 # ==================== 硬编码配置 ====================
 MODEL_NAME = "segresnetds"
 MODEL_INPUT_SIZE = 160  # 160³ 输入
-MAX_EPOCHS = 12
+MAX_EPOCHS = 200
 LEARNING_RATE = 5e-4  # 8卡大batch适当降低
 WEIGHT_DECAY = 1e-4
 GRADIENT_CLIP_VAL = 1.0
 PRECISION = "16-mixed"
-WARMUP_EPOCHS = 2  # 12 epoch 对应
+WARMUP_EPOCHS = 20  # 12 epoch 对应
 ACCUMULATE_GRAD_BATCHES = 1
-BATCH_SIZE = 8
+BATCH_SIZE = 12
 
 # Early Stopping 配置
-EARLY_STOP_PATIENCE = 5  # 12 epoch 对应
+EARLY_STOP_PATIENCE = 20  # 12 epoch 对应
 EARLY_STOP_MIN_DELTA = 0.001
 
 # SegResNetDS 参数
