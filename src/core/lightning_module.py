@@ -6,9 +6,14 @@
 - Patch训练 (train_patch.py)
 - Deep Supervision
 - DDP训练
+- 可选 Topology loss (Betti matching)
 
 学习率策略: Warmup + PolyLR (nnUNet 风格)
 """
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -46,14 +51,26 @@ class VesuviusSegmentationModule(pl.LightningModule):
         eta_min: float = 1e-5,
         poly_power: float = 0.9,
         ignore_label: int = 2,
+        topo_loss_fn: Optional[nn.Module] = None,
+        topo_weight: float = 0.0,
+        topo_warmup_steps: int = 0,
+        topo_every_n_steps: int = 1,
+        topo_cross_block_size: Optional[int] = None,
     ):
         super().__init__()
-        self.save_hyperparameters(ignore=['model', 'loss_fn'])
+        self.save_hyperparameters(ignore=['model', 'loss_fn', 'topo_loss_fn'])
 
         self.model = model
         self.loss_fn = loss_fn
         self.ds_weights = ds_weights
         self.ignore_label = ignore_label
+        self.topo_loss_fn = topo_loss_fn
+        self.topo_weight = float(topo_weight)
+        self.topo_warmup_steps = max(0, int(topo_warmup_steps))
+        self.topo_every_n_steps = max(1, int(topo_every_n_steps))
+        self.topo_cross_block_size = (
+            None if topo_cross_block_size is None else int(topo_cross_block_size)
+        )
 
     def forward(self, x):
         return self.model(x)
@@ -114,14 +131,96 @@ class VesuviusSegmentationModule(pl.LightningModule):
 
             # 归一化
             weight_sum = sum(self.ds_weights)
-            loss_val = total_loss / weight_sum
+            seg_loss = total_loss / weight_sum
             dice_val = total_dice / weight_sum
             focal_val = total_focal / weight_sum
         else:
             loss_dict = self.loss_fn(outputs, labels, return_dict=True)
-            loss_val = loss_dict["loss"]
+            seg_loss = loss_dict["loss"]
             dice_val = loss_dict["dice"]
             focal_val = loss_dict["focal"]
+
+        topo_loss = None
+        topo_stats: Optional[Dict[str, Any]] = None
+        should_topo = (
+            self.topo_loss_fn is not None
+            and self.topo_weight > 0
+            and (self.global_step % self.topo_every_n_steps == 0)
+        )
+        if should_topo:
+            logits0 = outputs[0] if isinstance(outputs, list) else outputs
+            try:
+                try:
+                    topo_out = self.topo_loss_fn(
+                        logits0,
+                        labels,
+                        return_dict=True,
+                        cross_block_size=self.topo_cross_block_size,
+                    )
+                except TypeError:
+                    topo_out = self.topo_loss_fn(logits0, labels, return_dict=True)
+
+                if isinstance(topo_out, dict):
+                    topo_loss = topo_out.get("loss")
+                    stats = topo_out.get("stats")
+                    if stats is not None:
+                        topo_stats = {
+                            "seconds_prepare_numpy": float(
+                                getattr(stats, "seconds_prepare_numpy", 0.0)
+                            ),
+                            "seconds_compute_matching": float(
+                                getattr(stats, "seconds_compute_matching", 0.0)
+                            ),
+                            "seconds_gather_and_reduce": float(
+                                getattr(stats, "seconds_gather_and_reduce", 0.0)
+                            ),
+                            "matched_terms": float(getattr(stats, "matched_pairs", 0.0)),
+                            "unmatched_terms": float(
+                                getattr(stats, "unmatched_pairs_input1", 0.0)
+                            ),
+                        }
+                    cross_block = topo_out.get("cross_block")
+                    if isinstance(cross_block, dict):
+                        topo_stats = topo_stats or {}
+                        matched_total = float(cross_block.get("input1_matched_total", 0))
+                        matched_cross = float(cross_block.get("input1_matched_cross", 0))
+                        unmatched_total = float(cross_block.get("input1_unmatched_total", 0))
+                        unmatched_cross = float(cross_block.get("input1_unmatched_cross", 0))
+                        all_total = matched_total + unmatched_total
+                        all_cross = matched_cross + unmatched_cross
+                        topo_stats["cross_block_input1_total_ratio"] = (
+                            all_cross / all_total if all_total > 0 else 0.0
+                        )
+                        topo_stats["cross_block_input1_match_ratio"] = (
+                            matched_cross / matched_total if matched_total > 0 else 0.0
+                        )
+                        topo_stats["cross_block_input1_unmatched_ratio"] = (
+                            unmatched_cross / unmatched_total if unmatched_total > 0 else 0.0
+                        )
+                else:
+                    topo_loss = topo_out
+            except Exception as e:
+                topo_loss = None
+                topo_stats = {"error": str(e)}
+
+        if topo_loss is not None:
+            topo_weight_eff = self.topo_weight
+            if self.topo_warmup_steps > 0:
+                topo_weight_eff = self.topo_weight * min(
+                    1.0, float(self.global_step + 1) / float(self.topo_warmup_steps)
+                )
+            self.log(
+                "train/topo_weight_eff",
+                torch.tensor(topo_weight_eff, device=seg_loss.device, dtype=torch.float32),
+                on_step=True,
+                on_epoch=False,
+                prog_bar=False,
+                sync_dist=False,
+                batch_size=batch_size,
+            )
+            loss_val = seg_loss + topo_weight_eff * topo_loss
+        else:
+            loss_val = seg_loss
 
         self.log(
             "train/loss",
@@ -132,6 +231,38 @@ class VesuviusSegmentationModule(pl.LightningModule):
             sync_dist=False,
             batch_size=batch_size,
         )
+        self.log(
+            "train/seg_loss",
+            seg_loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=False,
+            sync_dist=False,
+            batch_size=batch_size,
+        )
+        if topo_loss is not None:
+            self.log(
+                "train/topo_loss",
+                topo_loss,
+                on_step=True,
+                on_epoch=True,
+                prog_bar=False,
+                sync_dist=False,
+                batch_size=batch_size,
+            )
+        if topo_stats is not None:
+            for k, v in topo_stats.items():
+                if k == "error":
+                    continue
+                self.log(
+                    f"train/topo/{k}",
+                    torch.tensor(v, device=loss_val.device, dtype=torch.float32),
+                    on_step=True,
+                    on_epoch=False,
+                    prog_bar=False,
+                    sync_dist=False,
+                    batch_size=batch_size,
+                )
         self.log(
             "train/dice_loss",
             dice_val,
