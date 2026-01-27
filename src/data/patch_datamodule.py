@@ -2,7 +2,7 @@
 Patch DataModule - PyTorch Lightning封装
 
 特点:
-1. 自动划分训练/验证集
+1. 自动划分训练/验证集（支持 ratio 和 k-fold 两种模式）
 2. 加载 class_locations.pkl
 3. 支持 DDP
 4. 验证时固定种子
@@ -11,7 +11,7 @@ Patch DataModule - PyTorch Lightning封装
 import pickle
 from collections import Counter
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import pytorch_lightning as pl
@@ -36,7 +36,9 @@ class PatchDataModule(pl.LightningDataModule):
         patch_size: patch大小
         batch_size: 训练batch大小
         num_workers: DataLoader workers
-        val_ratio: 验证集比例
+        val_ratio: 验证集比例（ratio 模式）
+        kfold_file: kfold_splits.json 路径（k-fold 模式）
+        fold: fold 索引 0~K-1（k-fold 模式）
         num_patches_per_epoch: 每epoch的迭代次数 (每个GPU)
         val_patches: 验证集patch数量
         val_batch_size: 验证batch大小
@@ -56,6 +58,8 @@ class PatchDataModule(pl.LightningDataModule):
         batch_size: int = 2,
         num_workers: int = 4,
         val_ratio: float = 0.2,
+        kfold_file: Optional[str] = None,
+        fold: Optional[int] = None,
         num_patches_per_epoch: int = 250,
         val_patches: int = 200,
         val_batch_size: int = 8,
@@ -73,6 +77,8 @@ class PatchDataModule(pl.LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.val_ratio = val_ratio
+        self.kfold_file = kfold_file
+        self.fold = fold
         self.num_patches_per_epoch = num_patches_per_epoch
         self.val_patches = val_patches
         self.val_batch_size = val_batch_size
@@ -114,13 +120,33 @@ class PatchDataModule(pl.LightningDataModule):
         # 获取所有 vol_ids
         all_vol_ids = sorted(self.class_locations.keys())
 
-        # 顺序划分
-        train_size = int(len(all_vol_ids) * (1 - self.val_ratio))
-        self.train_vol_ids = all_vol_ids[:train_size]
-        self.val_vol_ids = all_vol_ids[train_size:]
+        # ===== K-Fold 模式 =====
+        if self.kfold_file is not None and self.fold is not None:
+            from data.kfold import load_fold_split
 
-        print(f"Train volumes: {len(self.train_vol_ids)}")
-        print(f"Val volumes:   {len(self.val_vol_ids)}")
+            train_ids_str, val_ids_str = load_fold_split(self.kfold_file, self.fold)
+
+            # 过滤：只保留 class_locations 中存在的 vol_id
+            all_vol_ids_str = set(str(v) for v in all_vol_ids)
+            self.train_vol_ids = [
+                v for v in all_vol_ids
+                if str(v) in set(train_ids_str) and str(v) in all_vol_ids_str
+            ]
+            self.val_vol_ids = [
+                v for v in all_vol_ids
+                if str(v) in set(val_ids_str) and str(v) in all_vol_ids_str
+            ]
+
+            print(f"K-Fold split (fold {self.fold}): "
+                  f"Train={len(self.train_vol_ids)}, Val={len(self.val_vol_ids)}")
+        else:
+            # ===== Ratio 模式（原始逻辑）=====
+            train_size = int(len(all_vol_ids) * (1 - self.val_ratio))
+            self.train_vol_ids = all_vol_ids[:train_size]
+            self.val_vol_ids = all_vol_ids[train_size:]
+
+            print(f"Train volumes: {len(self.train_vol_ids)}")
+            print(f"Val volumes:   {len(self.val_vol_ids)}")
 
         # 打印 shape 分布
         shapes = [

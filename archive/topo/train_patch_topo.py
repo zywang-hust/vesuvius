@@ -111,8 +111,8 @@ LABEL_SMOOTHING = 0.0
 # Topo loss has *spiky* gradients (sparse but very large at birth/death coords).
 # A real-batch gradient probe (160^3, bs=12, epoch_183 ckpt) suggests
 # `TOPO_WEIGHT ≈ 1e-3` makes topo-grad L2 roughly comparable to DS seg-grad.
-TOPO_WEIGHT = 1e-3  # set to 0.0 to disable topo term
-TOPO_WEIGHT_WARMUP_STEPS = 100  # ramp topo weight to avoid shock updates
+TOPO_WEIGHT = 1e-2  # aggressive: immediately boost topo influence
+TOPO_WEIGHT_WARMUP_STEPS = 0  # no warmup (full weight from step 1)
 TOPO_DOWNSAMPLE = 1  # MUST remain 1 for full-res equivalence
 TOPO_MAX_SAMPLES = BATCH_SIZE  # MUST cover the full per-rank batch
 TOPO_RANDOMIZE_SAMPLES = False  # irrelevant when max_samples == batch_size
@@ -388,12 +388,11 @@ def main():
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=f"../../../logs/{run_name}/checkpoints",
-        filename="epoch_{epoch:03d}_dice_{val/dice_score:.4f}",
-        monitor="val/dice_score",
-        mode="max",
-        save_top_k=3,
+        filename="epoch_{epoch:03d}",
+        save_top_k=-1,
         save_last=True,
-        auto_insert_metric_name=False,
+        every_n_epochs=1,
+        save_on_train_epoch_end=True,
     )
 
     lr_monitor = LearningRateMonitor(logging_interval="epoch")

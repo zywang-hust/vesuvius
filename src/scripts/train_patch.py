@@ -10,12 +10,14 @@ Patch-based 训练脚本 - nnUNet 风格 (多卡 DDP 支持)
 5. 每 epoch 固定迭代次数
 6. 损失函数和增强与现有配置一致
 7. 支持多卡 DDP，也可退化到单卡
+8. 支持 5-Fold 交叉验证（顺序训练所有 fold）
 """
 
 import os
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -50,7 +52,7 @@ OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
-ITERATIONS_PER_EPOCH = 100  # 每 epoch 的迭代次数 (每个 GPU)
+ITERATIONS_PER_EPOCH = 50 # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
 BATCH_SIZE = 12
 ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 8 * 1 * 8 = 64
@@ -83,6 +85,12 @@ VAL_PATCHES = 200  # 验证时采样的 patch 数（固定种子）
 VAL_BATCH_SIZE = 8  # 验证时的 batch size
 VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 
+# K-Fold 交叉验证
+# 列表: 顺序训练所有 fold, 如 [0,1,2,3,4]
+# 设 None 则走 VAL_RATIO 模式
+FOLDS = [0, 1, 2, 3, 4]
+KFOLD_FILE = str(Path(__file__).parent.parent.parent / "data" / "kfold_splits.json")
+
 # DataLoader
 NUM_WORKERS = 10  # DDP 环境下增加并发
 PREFETCH_FACTOR = 2
@@ -101,7 +109,8 @@ WANDB_ENTITY = "1278117059-huazhong-university-of-science-and-technology"
 # ========================================================================
 
 
-def main():
+def train_fold(fold):
+    """训练单个 fold"""
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     is_rank0 = local_rank == 0
 
@@ -114,6 +123,7 @@ def main():
         return
 
     # DataModule
+    use_kfold = fold is not None
     dm = PatchDataModule(
         data_dir=str(data_dir),
         class_locations_file=CLASS_LOCATIONS_FILE,
@@ -121,6 +131,8 @@ def main():
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
         val_ratio=VAL_RATIO,
+        kfold_file=KFOLD_FILE if use_kfold else None,
+        fold=fold,
         num_patches_per_epoch=ITERATIONS_PER_EPOCH,
         val_patches=VAL_PATCHES,
         val_batch_size=VAL_BATCH_SIZE,
@@ -160,14 +172,15 @@ def main():
         weight_decay=WEIGHT_DECAY,
         max_epochs=NUM_EPOCHS,
         warmup_epochs=WARMUP_EPOCHS,
-        eta_min=1e-5,
+        eta_min=5e-6,
         ignore_label=IGNORE_LABEL,
     )
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
+    fold_tag = f"_fold{fold}" if fold is not None else ""
     run_name = (
         f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
-        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
+        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}{fold_tag}_{timestamp}"
     )
 
     checkpoint_callback = ModelCheckpoint(
@@ -226,6 +239,7 @@ def main():
         "iterations_per_epoch": ITERATIONS_PER_EPOCH,
         "oversample_foreground": OVERSAMPLE_FOREGROUND_PERCENT,
         "num_devices": NUM_DEVICES,
+        "fold": fold,
     }
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
@@ -263,6 +277,8 @@ def main():
 
     print("\n" + "=" * 60)
     print(f"Patch-based Training - SegResNetDS (DDP)")
+    if fold is not None:
+        print(f"  Fold {fold}")
     print("=" * 60)
     print(f"Patch Size:       {PATCH_SIZE}")
     print(f"Train Batch:      {BATCH_SIZE}")
@@ -282,8 +298,42 @@ def main():
 
     trainer.fit(model, dm)
 
-    print("\nTraining completed!")
+    print(f"\nFold {fold} training completed!")
     print(f"Checkpoints: ../../../logs/{run_name}/checkpoints/")
+
+
+def main():
+    # 子进程模式：训练指定 fold
+    fold_env = os.environ.get("_VESUVIUS_FOLD")
+    if fold_env is not None:
+        train_fold(int(fold_env))
+        return
+
+    # 无 fold：走原来的 VAL_RATIO 模式
+    if FOLDS is None:
+        train_fold(None)
+        return
+
+    # 多 fold：顺序启动子进程
+    n_folds = len(FOLDS)
+    for i, fold in enumerate(FOLDS):
+        print("\n" + "#" * 60)
+        print(f"#  K-Fold Training: Fold {fold} ({i+1}/{n_folds})")
+        print("#" * 60 + "\n")
+
+        env = os.environ.copy()
+        env["_VESUVIUS_FOLD"] = str(fold)
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve())],
+            env=env,
+        )
+        if result.returncode != 0:
+            print(f"\nFold {fold} failed (return code {result.returncode}), stopping.")
+            sys.exit(result.returncode)
+
+    print("\n" + "#" * 60)
+    print(f"#  All {n_folds} folds completed!")
+    print("#" * 60)
 
 
 if __name__ == "__main__":

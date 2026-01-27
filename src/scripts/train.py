@@ -65,6 +65,9 @@ IGNORE_LABEL = 2
 
 # 数据划分
 VAL_RATIO = 0.2
+# K-Fold 交叉验证 (0~4, 设 None 则走 VAL_RATIO 模式)
+FOLD = 0
+KFOLD_FILE = str(Path(__file__).parent.parent.parent / "data" / "kfold_splits.json")
 
 # 断点续训
 RESUME_CKPT = None  # 从头训练
@@ -111,6 +114,8 @@ def main():
         batch_size=BATCH_SIZE,
         num_workers=NUM_WORKERS,
         val_ratio=VAL_RATIO,
+        kfold_file=KFOLD_FILE if FOLD is not None else None,
+        fold=FOLD,
         profile_timing=ENABLE_PROFILING,
         profile_sync_cuda=PROFILE_SYNC_CUDA,
     )
@@ -148,9 +153,10 @@ def main():
     )
 
     timestamp = datetime.now().strftime("%m%d_%H%M")
+    fold_tag = f"_fold{FOLD}" if FOLD is not None else ""
     run_name = (
         f"segresnetds_f{INIT_FILTERS}_{MODEL_INPUT_SIZE}"
-        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}_{timestamp}"
+        f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}{fold_tag}_{timestamp}"
     )
 
     checkpoint_callback = ModelCheckpoint(

@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import pytorch_lightning as pl
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import LambdaLR, SequentialLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, SequentialLR
 
 
 class VesuviusSegmentationModule(pl.LightningModule):
@@ -218,6 +218,25 @@ class VesuviusSegmentationModule(pl.LightningModule):
                 sync_dist=False,
                 batch_size=batch_size,
             )
+            topo_term = topo_weight_eff * topo_loss
+            self.log(
+                "train/topo_loss_weighted",
+                topo_term,
+                on_step=True,
+                on_epoch=True,
+                prog_bar=False,
+                sync_dist=False,
+                batch_size=batch_size,
+            )
+            self.log(
+                "train/topo_weighted_to_seg_ratio",
+                topo_term.detach() / (seg_loss.detach() + 1e-12),
+                on_step=True,
+                on_epoch=True,
+                prog_bar=False,
+                sync_dist=False,
+                batch_size=batch_size,
+            )
             loss_val = seg_loss + topo_weight_eff * topo_loss
         else:
             loss_val = seg_loss
@@ -346,22 +365,17 @@ class VesuviusSegmentationModule(pl.LightningModule):
 
         warmup_scheduler = LambdaLR(optimizer, lr_lambda=warmup_lambda)
 
-        # PolyLR: lr = base_lr * (1 - epoch/max_epochs)^power
-        # 比 CosineAnnealing 衰减更平缓，后期学习率更高
-        poly_epochs = max(1, self.hparams.max_epochs - self.hparams.warmup_epochs)
-        eta_min_ratio = self.hparams.eta_min / self.hparams.lr
-
-        def poly_lambda(epoch):
-            # epoch 是相对于 poly 阶段的 epoch（从 0 开始）
-            progress = epoch / poly_epochs
-            poly_factor = (1 - progress) ** self.hparams.poly_power
-            return max(eta_min_ratio, poly_factor)
-
-        poly_scheduler = LambdaLR(optimizer, lr_lambda=poly_lambda)
+        # CosineAnnealing: warmup 结束后余弦衰减到 eta_min
+        cosine_epochs = max(1, self.hparams.max_epochs - self.hparams.warmup_epochs)
+        cosine_scheduler = CosineAnnealingLR(
+            optimizer,
+            T_max=cosine_epochs,
+            eta_min=self.hparams.eta_min,
+        )
 
         scheduler = SequentialLR(
             optimizer,
-            schedulers=[warmup_scheduler, poly_scheduler],
+            schedulers=[warmup_scheduler, cosine_scheduler],
             milestones=[self.hparams.warmup_epochs],
         )
 

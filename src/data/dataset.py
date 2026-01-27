@@ -9,7 +9,7 @@ Dataset for Vesuvius Challenge
 
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import time
@@ -68,26 +68,55 @@ def _find_csv(data_dir: Path) -> Path:
     return csv_path
 
 
-def split_data(data_dir: str, val_ratio: float = 0.2):
+def split_data(data_dir: str, val_ratio: float = 0.2,
+               kfold_file: Optional[str] = None, fold: Optional[int] = None):
     """
-    分层 + 空间分离划分
+    数据划分（支持 ratio 模式和 k-fold 模式）
 
-    策略:
-    1. 按 scroll_id 分层：确保每个 scroll 在 train/val 中比例相同
-    2. 空间分离：每个 scroll 内按 ID 排序，取后 val_ratio 作为验证集
+    模式 1 (默认): 分层 + 空间分离
+        按 scroll_id 分层，每组内按 ID 排序取后 val_ratio 作为验证集
 
-    优点:
-    - 各 scroll 比例均匀
-    - 无空间泄露（训练/验证 ID 范围不重叠）
+    模式 2 (k-fold): 读取预生成的 fold 文件
+        kfold_file + fold 同时指定时启用
 
     Args:
         data_dir: 数据目录（包含 images/ 和 labels/ 子目录）
-        val_ratio: 验证集比例
+        val_ratio: 验证集比例（仅 ratio 模式）
+        kfold_file: kfold_splits.json 路径（k-fold 模式）
+        fold: fold 索引 0~K-1（k-fold 模式）
 
     Returns:
         (train_images, train_labels, val_images, val_labels)
     """
     data_dir = Path(data_dir)
+
+    # ===== K-Fold 模式 =====
+    if kfold_file is not None and fold is not None:
+        from data.kfold import load_fold_split
+
+        train_ids_str, val_ids_str = load_fold_split(kfold_file, fold)
+
+        train_images, train_labels = [], []
+        val_images, val_labels = [], []
+
+        for vol_id in train_ids_str:
+            img_path = data_dir / "images" / f"{vol_id}.npy"
+            lbl_path = data_dir / "labels" / f"{vol_id}.npy"
+            if img_path.exists():
+                train_images.append(str(img_path))
+                train_labels.append(str(lbl_path))
+
+        for vol_id in val_ids_str:
+            img_path = data_dir / "images" / f"{vol_id}.npy"
+            lbl_path = data_dir / "labels" / f"{vol_id}.npy"
+            if img_path.exists():
+                val_images.append(str(img_path))
+                val_labels.append(str(lbl_path))
+
+        print(f"K-Fold split (fold {fold}): Train={len(train_images)}, Val={len(val_images)}")
+        return train_images, train_labels, val_images, val_labels
+
+    # ===== Ratio 模式（原始逻辑）=====
     csv_path = _find_csv(data_dir)
     df = pd.read_csv(csv_path)
 
@@ -147,6 +176,8 @@ class VesuviusDataModule(pl.LightningDataModule):
         num_workers: int = 8,
         prefetch_factor: int = 2,
         val_ratio: float = 0.2,
+        kfold_file: Optional[str] = None,
+        fold: Optional[int] = None,
         profile_timing: bool = False,
         profile_sync_cuda: bool = True,
         use_channels_last_3d: bool = False,
@@ -157,6 +188,8 @@ class VesuviusDataModule(pl.LightningDataModule):
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor
         self.val_ratio = val_ratio
+        self.kfold_file = kfold_file
+        self.fold = fold
         self.train_transforms = self._get_train_transforms()
         self.val_transforms = None
         self.profile_timing = profile_timing
@@ -190,7 +223,8 @@ class VesuviusDataModule(pl.LightningDataModule):
 
     def setup(self, stage=None):
         train_imgs, train_lbls, val_imgs, val_lbls = split_data(
-            self.data_dir, val_ratio=self.val_ratio
+            self.data_dir, val_ratio=self.val_ratio,
+            kfold_file=self.kfold_file, fold=self.fold,
         )
         self.train_dataset = VesuviusDataset(
             train_imgs, train_lbls, transforms=self.train_transforms
