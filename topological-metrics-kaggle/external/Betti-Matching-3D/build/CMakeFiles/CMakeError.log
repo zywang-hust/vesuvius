@@ -1,0 +1,63 @@
+Performing C SOURCE FILE Test CMAKE_HAVE_LIBC_PTHREAD failed with the following output:
+Change Dir: /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp
+
+Run Build Command(s):/usr/bin/make cmTC_39192/fast && /usr/bin/make -f CMakeFiles/cmTC_39192.dir/build.make CMakeFiles/cmTC_39192.dir/build
+make[1]: Entering directory '/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp'
+Building C object CMakeFiles/cmTC_39192.dir/src.c.o
+/usr/bin/cc   -DCMAKE_HAVE_LIBC_PTHREAD   -o CMakeFiles/cmTC_39192.dir/src.c.o   -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp/src.c
+Linking C executable cmTC_39192
+/home/cmake-3.16.0-Linux-x86_64/bin/cmake -E cmake_link_script CMakeFiles/cmTC_39192.dir/link.txt --verbose=1
+/usr/bin/cc  -DCMAKE_HAVE_LIBC_PTHREAD    CMakeFiles/cmTC_39192.dir/src.c.o  -o cmTC_39192 
+/usr/local/bin/ld: CMakeFiles/cmTC_39192.dir/src.c.o: in function `main':
+src.c:(.text+0x2d): undefined reference to `pthread_create'
+/usr/local/bin/ld: src.c:(.text+0x39): undefined reference to `pthread_detach'
+/usr/local/bin/ld: src.c:(.text+0x4a): undefined reference to `pthread_join'
+/usr/local/bin/ld: src.c:(.text+0x5e): undefined reference to `pthread_atfork'
+collect2: error: ld returned 1 exit status
+CMakeFiles/cmTC_39192.dir/build.make:86: recipe for target 'cmTC_39192' failed
+make[1]: *** [cmTC_39192] Error 1
+make[1]: Leaving directory '/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp'
+Makefile:121: recipe for target 'cmTC_39192/fast' failed
+make: *** [cmTC_39192/fast] Error 2
+
+
+Source file was:
+#include <pthread.h>
+
+void* test_func(void* data)
+{
+  return data;
+}
+
+int main(void)
+{
+  pthread_t thread;
+  pthread_create(&thread, NULL, test_func, NULL);
+  pthread_detach(thread);
+  pthread_join(thread, NULL);
+  pthread_atfork(NULL, NULL, NULL);
+  pthread_exit(NULL);
+
+  return 0;
+}
+
+Determining if the function pthread_create exists in the pthreads failed with the following output:
+Change Dir: /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp
+
+Run Build Command(s):/usr/bin/make cmTC_e3b2f/fast && /usr/bin/make -f CMakeFiles/cmTC_e3b2f.dir/build.make CMakeFiles/cmTC_e3b2f.dir/build
+make[1]: Entering directory '/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp'
+Building C object CMakeFiles/cmTC_e3b2f.dir/CheckFunctionExists.c.o
+/usr/bin/cc   -DCHECK_FUNCTION_EXISTS=pthread_create   -o CMakeFiles/cmTC_e3b2f.dir/CheckFunctionExists.c.o   -c /home/cmake-3.16.0-Linux-x86_64/share/cmake-3.16/Modules/CheckFunctionExists.c
+Linking C executable cmTC_e3b2f
+/home/cmake-3.16.0-Linux-x86_64/bin/cmake -E cmake_link_script CMakeFiles/cmTC_e3b2f.dir/link.txt --verbose=1
+/usr/bin/cc  -DCHECK_FUNCTION_EXISTS=pthread_create    CMakeFiles/cmTC_e3b2f.dir/CheckFunctionExists.c.o  -o cmTC_e3b2f  -lpthreads 
+/usr/local/bin/ld: cannot find -lpthreads
+collect2: error: ld returned 1 exit status
+CMakeFiles/cmTC_e3b2f.dir/build.make:86: recipe for target 'cmTC_e3b2f' failed
+make[1]: *** [cmTC_e3b2f] Error 1
+make[1]: Leaving directory '/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build/CMakeFiles/CMakeTmp'
+Makefile:121: recipe for target 'cmTC_e3b2f/fast' failed
+make: *** [cmTC_e3b2f/fast] Error 2
+
+
+

@@ -12,8 +12,10 @@
 - `src/core/`: 模型工厂与指标
 - `src/data/`: 数据集与预处理
 - `src/losses/`: 自定义 loss
+- `src/postprocess/`: 后处理（sheetness / frangi-like surfaceness）
 - `kaggle/`: notebook 辅助脚本
 - `docs/`: 额外说明
+- `docs/profiling/`: Profiling 记录与结论
 - `CLAUDE.md`: 仓库约定/背景说明
 
 ## Build / 安装
@@ -25,9 +27,14 @@
 - 训练(patch): `python patch/train_patch.py`
 - Debug(2 batches): `python train.py --debug`
 - 评估: `python evaluate.py`
-- 后处理搜索: `python postprocess_eval.py`
+- 官方指标评估(后处理): `python evaluate_postprocess.py`
+- 后处理搜索(Frangi-like surfaceness): `python src/postprocess/search_postprocess_frangi_surf.py`
+- 后处理搜索(官方指标): `python src/postprocess/search_postprocess_frangi_surf_official.py`
 - 推理(全图): `python inference.py`
 - 推理(patch): `python patch/inference_patch.py`
+- Checkpoint 对比(官方指标, patch160): `python compare_checkpoints_official_patch160.py`
+- Profiling 汇总: `python profile_summary.py [path|dir] --latest`
+- 可视化弹性形变: `python visualize_elastic.py`
 - 预处理(从 `src`): `python -m data.preprocess --size 160 --data_dir ../data/npy_320 --output_dir ../data/npy_160`
 
 ## 测试 / Lint / 单测
@@ -91,6 +98,7 @@
 - GPU 增强在 `on_after_batch_transfer()` 中执行
 - SegResNetDS 推理时取 `logits[0]`
 - 评估指标计算耗时，避免频繁全量运行
+- StepProfiler 产出 jsonl 在 `logs/profile/`，用 `src/scripts/profile_summary.py` 汇总
 
 ## 数据 I/O
 - NPY 读取后保持 channel 维度，仅在可视化时 squeeze
@@ -107,6 +115,7 @@
 - 需要跑重任务时先与用户确认
 - 多 GPU / DDP 配置集中在脚本常量中
 - 训练中显存紧张时优先减少 batch/patch
+- `logs/` 已包含 `train.py` 5-fold 160 patch 训练产物（本地训练完成）
 
 ## 路径约定（常用本地目录）
 - `data/raw/`: 原始 TIF
@@ -117,8 +126,8 @@
 
 ## 依赖与环境
 - 需要 CUDA GPU
-- 主要依赖: `torch`, `pytorch_lightning`, `monai`, `numpy`, `scipy`, `tifffile`
-- 如存在 `metrics/topological-metrics-kaggle/`，安装: `pip install -e .`
+- 主要依赖: `torch`, `pytorch_lightning`, `monai`, `numpy`, `scipy`, `tifffile`, `pandas`, `tqdm`
+- 如存在 `topological-metrics-kaggle/`，安装: `pip install -e .`
 
 ## 提交与协作
 - 提交信息格式: `Type: summary`（例如 `Fix: ...`）
@@ -138,7 +147,13 @@
 - 训练入口: `src/scripts/train.py`
 - Patch 训练入口: `src/scripts/patch/train_patch.py`
 - 评估入口: `src/scripts/evaluate.py`
+- 后处理官方评估: `src/scripts/evaluate_postprocess.py`
 - 推理入口: `src/scripts/inference.py`
+- 后处理搜索(Frangi-like): `src/postprocess/search_postprocess_frangi_surf.py`
+- 后处理搜索(官方指标): `src/postprocess/search_postprocess_frangi_surf_official.py`
+- Checkpoint 对比(官方指标): `src/scripts/compare_checkpoints_official_patch160.py`
+- Profiling 汇总: `src/scripts/profile_summary.py`
+- 弹性形变可视化: `src/scripts/visualize_elastic.py`
 - 数据集实现: `src/data/dataset.py`
 - 模型工厂: `src/core/models.py`
 - 损失函数: `src/losses/dice_focal.py`

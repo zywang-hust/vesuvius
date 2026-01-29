@@ -1,0 +1,73 @@
+Using device: cuda
+Output directory: ../../outputs/val_predictions
+
+Loading validation data...
+Data split: Train=631, Val=155
+  Per-scroll distribution:
+    26002:  66 train + 16 val =  82 total
+    26010: 104 train + 25 val = 129 total
+    34117: 301 train + 75 val = 376 total
+    35360: 136 train + 34 val = 170 total
+    44430:  13 train +  3 val =  16 total
+    53997:  11 train +  2 val =  13 total
+Validation samples: 155
+
+Loading model from checkpoint: last.ckpt
+Traceback (most recent call last):
+  File "/root/paddlejob/workspace/env_run/xjwu/vesuvius/src/scripts/export_val_predictions.py", line 124, in <module>
+    main()
+  File "/root/paddlejob/workspace/env_run/xjwu/vesuvius/src/scripts/export_val_predictions.py", line 75, in main
+    model = VesuviusSegmentationModule.load_from_checkpoint(
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/pytorch_lightning/utilities/model_helpers.py", line 130, in wrapper
+    return self.method(cls_type, *args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/pytorch_lightning/core/module.py", line 1781, in load_from_checkpoint
+    loaded = _load_from_checkpoint(
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/pytorch_lightning/core/saving.py", line 93, in _load_from_checkpoint
+    model = _load_state(cls, checkpoint, strict=strict, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/pytorch_lightning/core/saving.py", line 167, in _load_state
+    obj = instantiator(cls, _cls_kwargs) if instantiator else cls(**_cls_kwargs)
+TypeError: VesuviusSegmentationModule.__init__() missing 2 required positional arguments: 'model' and 'loss_fn'
+Using device: cuda
+Output directory: ../../outputs/val_predictions
+
+Loading validation data...
+Data split: Train=631, Val=155
+  Per-scroll distribution:
+    26002:  66 train + 16 val =  82 total
+    26010: 104 train + 25 val = 129 total
+    34117: 301 train + 75 val = 376 total
+    35360: 136 train + 34 val = 170 total
+    44430:  13 train +  3 val =  16 total
+    53997:  11 train +  2 val =  13 total
+Validation samples: 155
+
+Loading model from checkpoint: last.ckpt
+
+Inferencing on 10 samples...
+Exporting:   0%|                                                                                                                                                                                                            | 0/10 [00:00<?, ?it/s]Exporting:   0%|                                                                                                                                                                                                            | 0/10 [00:00<?, ?it/s]
+Traceback (most recent call last):
+  File "/root/paddlejob/workspace/env_run/xjwu/vesuvius/src/scripts/export_val_predictions.py", line 148, in <module>
+    main()
+  File "/root/paddlejob/workspace/env_run/xjwu/vesuvius/src/scripts/export_val_predictions.py", line 122, in main
+    logits = model(image_tensor)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1739, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1750, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/root/paddlejob/workspace/env_run/xjwu/vesuvius/src/core/lightning_module.py", line 95, in forward
+    return self.model(x)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1739, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1750, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/monai/networks/nets/mednext.py", line 233, in forward
+    x = self.stem(x)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1739, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1750, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/conv.py", line 725, in forward
+    return self._conv_forward(input, self.weight, self.bias)
+  File "/root/miniconda3/envs/ven/lib/python3.10/site-packages/torch/nn/modules/conv.py", line 720, in _conv_forward
+    return F.conv3d(
+RuntimeError: Input type (c10::Half) and bias type (float) should be the same

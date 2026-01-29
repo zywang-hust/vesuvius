@@ -1,0 +1,6 @@
+Looking in indexes: https://pypi.tuna.tsinghua.edu.cn/simple
+Requirement already satisfied: zarr in /root/miniconda3/envs/ven/lib/python3.10/site-packages (2.18.3)
+Requirement already satisfied: asciitree in /root/miniconda3/envs/ven/lib/python3.10/site-packages (from zarr) (0.3.3)
+Requirement already satisfied: numpy>=1.24 in /root/miniconda3/envs/ven/lib/python3.10/site-packages (from zarr) (2.2.6)
+Requirement already satisfied: numcodecs>=0.10.0 in /root/miniconda3/envs/ven/lib/python3.10/site-packages (from zarr) (0.13.1)
+Requirement already satisfied: fasteners in /root/miniconda3/envs/ven/lib/python3.10/site-packages (from zarr) (0.20)

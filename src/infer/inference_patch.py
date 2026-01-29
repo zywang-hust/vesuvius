@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from scipy import ndimage
 from scipy.ndimage import generate_binary_structure
+from skimage.morphology import remove_small_objects as skimage_remove_small
 from tqdm import tqdm
 import tifffile
 from monai.networks.nets import SegResNetDS
@@ -41,11 +42,12 @@ USE_DUAL_GPU = True
 # TTA (DISABLED)
 TTA_ENABLED = False
 
-# Post-processing
-HYSTERESIS_ENABLED = True
-HYSTERESIS_HIGH = 0.70
-HYSTERESIS_LOW = 0.5
-RM_SMALL_ENABLED = False
+# Postprocess: clear3 -> hyst(0.90/0.50) -> z_close(1) -> rm(100)
+# 严格对齐 evaluate_clear3_hyst90_50_zclose1_rm100.py (Score=0.5607)
+CLEAR_BOUNDARY_WIDTH = 3
+HYSTERESIS_HIGH = 0.90
+HYSTERESIS_LOW = 0.50
+Z_CLOSE_RADIUS = 1
 RM_SMALL_MIN_SIZE = 100
 
 # Paths
@@ -83,20 +85,90 @@ def make_starts(dim: int, patch_size: int, stride: int) -> List[int]:
         starts.append(dim - patch_size)
     return starts
 
+def clear_boundary(arr: np.ndarray, width: int) -> np.ndarray:
+    """清零边界 width 像素 (对概率图)"""
+    result = arr.copy()
+    result[:width, :, :] = 0
+    result[-width:, :, :] = 0
+    result[:, :width, :] = 0
+    result[:, -width:, :] = 0
+    result[:, :, :width] = 0
+    result[:, :, -width:] = 0
+    return result
+
+
+def build_anisotropic_struct(z_radius: int, xy_radius: int):
+    """构建各向异性结构元素 (完全对齐 Kaggle 脚本)"""
+    z, r = z_radius, xy_radius
+    if z == 0 and r == 0:
+        return None
+    # 仅深度 (z_radius=1, xy_radius=0 -> (3,1,1) 结构)
+    if z > 0 and r == 0:
+        struct = np.zeros((2 * z + 1, 1, 1), dtype=bool)
+        struct[:, 0, 0] = True
+        return struct
+    # 仅平面
+    if z == 0 and r > 0:
+        size = 2 * r + 1
+        struct = np.zeros((1, size, size), dtype=bool)
+        cy, cx = r, r
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if dy * dy + dx * dx <= r * r:
+                    struct[0, cy + dy, cx + dx] = True
+        return struct
+    # 3D 结构
+    depth, size = 2 * z + 1, 2 * r + 1
+    struct = np.zeros((depth, size, size), dtype=bool)
+    cz, cy, cx = z, r, r
+    for dz in range(-z, z + 1):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if dy * dy + dx * dx <= r * r:
+                    struct[cz + dz, cy + dy, cx + dx] = True
+    return struct
+
+
 def apply_hysteresis(prob: np.ndarray, t_high: float, t_low: float) -> np.ndarray:
-    """Hysteresis thresholding with 26-connectivity."""
+    """Hysteresis 使用 binary_propagation (对齐 eval 脚本)"""
+    strong = prob >= t_high
+    weak = prob >= t_low
+    if not strong.any():
+        return np.zeros_like(prob, dtype=np.uint8)
     struct = generate_binary_structure(3, 3)
-    labeled, _ = ndimage.label(prob > t_low, structure=struct)
-    strong_labels = set(np.unique(labeled[prob > t_high])) - {0}
-    return np.isin(labeled, list(strong_labels)).astype(np.uint8)
+    mask = ndimage.binary_propagation(strong, mask=weak, structure=struct)
+    return mask.astype(np.uint8)
+
+
+def apply_z_close(mask: np.ndarray, z_radius: int) -> np.ndarray:
+    """Z 方向各向异性闭运算"""
+    if z_radius <= 0:
+        return mask
+    struct = build_anisotropic_struct(z_radius, 0)
+    if struct is not None:
+        mask = ndimage.binary_closing(mask.astype(bool), structure=struct)
+    return mask.astype(np.uint8)
+
 
 def remove_small(mask: np.ndarray, min_size: int) -> np.ndarray:
-    struct = generate_binary_structure(3, 3)
-    labeled, _ = ndimage.label(mask, structure=struct)
-    sizes = np.bincount(labeled.ravel())
-    keep = sizes >= min_size
-    keep[0] = False
-    return keep[labeled].astype(np.uint8)
+    """移除小于 min_size 的连通组件 (对齐 eval 脚本使用 skimage)"""
+    return skimage_remove_small(mask.astype(bool), min_size=min_size).astype(np.uint8)
+
+
+def postprocess_pipeline(prob: np.ndarray) -> np.ndarray:
+    """
+    完整后处理流程: clear3 -> hyst(0.90/0.50) -> z_close(1) -> rm(100)
+    严格对齐 evaluate_clear3_hyst90_50_zclose1_rm100.py
+    """
+    # 1. 边界清零 (对概率图)
+    prob = clear_boundary(prob, CLEAR_BOUNDARY_WIDTH)
+    # 2. Hysteresis
+    mask = apply_hysteresis(prob, HYSTERESIS_HIGH, HYSTERESIS_LOW)
+    # 3. Z 方向闭运算
+    mask = apply_z_close(mask, Z_CLOSE_RADIUS)
+    # 4. 移除小物体
+    mask = remove_small(mask, RM_SMALL_MIN_SIZE)
+    return mask
 
 def build_model(state_dict: dict, init_filters: int, device: str) -> torch.nn.Module:
     model = SegResNetDS(
@@ -243,6 +315,8 @@ def main():
     print(f"Patch: {PATCH_SIZE}, Stride: {STRIDE}, Batch: {BATCH_SIZE}")
     print(f"TTA: DISABLED (Single Pass)")
     print(f"Dual GPU: {USE_DUAL_GPU} (Simultaneous Patch Processing)")
+    print(f"Postprocess: clear3 -> hyst({HYSTERESIS_HIGH}/{HYSTERESIS_LOW}) -> z_close({Z_CLOSE_RADIUS}) -> rm({RM_SMALL_MIN_SIZE})")
+    print("(对齐 evaluate_clear3_hyst90_50_zclose1_rm100.py, Score=0.5607)")
     print("=" * 50)
 
     # Gaussian weight
@@ -295,14 +369,8 @@ def main():
         # Process Volume (Distributed across GPUs)
         prob_map = engine.process_volume(path)
 
-        # Post-processing
-        if HYSTERESIS_ENABLED:
-            pred = apply_hysteresis(prob_map, HYSTERESIS_HIGH, HYSTERESIS_LOW)
-        else:
-            pred = (prob_map > 0.5).astype(np.uint8)
-
-        if RM_SMALL_ENABLED:
-            pred = remove_small(pred, RM_SMALL_MIN_SIZE)
+        # 完整后处理流程 (对齐 evaluate_clear3_hyst90_50_zclose1_rm100.py)
+        pred = postprocess_pipeline(prob_map)
 
         # Save
         out_path = OUTPUT_DIR / f"{path.stem}.tif"

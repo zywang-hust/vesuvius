@@ -1,0 +1,232 @@
+[
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/main.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/main.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/main.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/utils.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/utils.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/utils.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_1D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_1D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_1D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_2D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_2D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_2D/dimension_1.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_1.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_1.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_2D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/dimension_1.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_1.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_1.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/dimension_2.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_2.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_2.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_3D/enumerators.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/enumerators.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/enumerators.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/inter_dimensions.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/inter_dimensions.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/inter_dimensions.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/top_dimension.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/top_dimension.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/top_dimension.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++    -O3 -DNDEBUG   -std=c++17 -o CMakeFiles/BettiMatching.dir/src/src_nD/enumerators.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/enumerators.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/enumerators.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/_BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/_BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/_BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/utils.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/utils.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/utils.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_1D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_1D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_1D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_1D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_2D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_2D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_2D/dimension_1.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_1.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/dimension_1.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_2D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_2D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/dimension_1.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_1.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_1.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/dimension_2.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_2.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/dimension_2.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_3D/enumerators.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/enumerators.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_3D/enumerators.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/BettiMatching.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/BettiMatching.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/BettiMatching.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/dimension_0.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/dimension_0.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/dimension_0.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/inter_dimensions.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/inter_dimensions.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/inter_dimensions.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/top_dimension.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/top_dimension.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/top_dimension.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/data_structures.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/data_structures.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/data_structures.cpp"
+},
+{
+  "directory": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/build",
+  "command": "/usr/bin/c++  -Dbetti_matching_EXPORTS -isystem /root/miniconda3/envs/ven/include/python3.10 -isystem /root/miniconda3/envs/ven/lib/python3.10/site-packages/pybind11/include  -O3 -DNDEBUG -fPIC -fvisibility=hidden   -flto=auto -fno-fat-lto-objects -std=c++17 -o CMakeFiles/betti_matching.dir/src/src_nD/enumerators.cpp.o -c /root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/enumerators.cpp",
+  "file": "/root/paddlejob/workspace/env_run/xjwu/vesuvius/topological-metrics-kaggle/external/Betti-Matching-3D/src/src_nD/enumerators.cpp"
+}
+]
