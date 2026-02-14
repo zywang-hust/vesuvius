@@ -1,11 +1,44 @@
-# Betti-Matching Topology Loss（Full‑Res）实现与性能记录
+# Topology Loss (Betti Matching) — 实现、调优与性能记录
 
-本文档记录在本仓库中集成 **Betti‑Matching‑3D**（Betti Matching / persistence pairing）做 3D 分割 topo loss 的实现方式、基准测试方法与“计算完全等价（full‑res、无 downsample）”前提下的性能排查结论。
+> 原 `topo_loss_training.md`、`topo_benchmarks.md`、`topo_betti_matching_fullres.md` 合并整理。
 
-> 关键约束（强制）
-> - **必须用真实场景**：从真实 patch 数据 + 真实模型输出（`epoch_183_dice_0.5794.ckpt`）计算 topo loss。
+本文档记录在本仓库中集成 **Betti‑Matching‑3D** 做 3D 分割 topo loss 的实现方式、训练用法、基准测试与性能排查结论。
+
+## 0. 快速上手
+
+### 环境
+
+```bash
+conda activate ven
+```
+
+Betti Matching 模块位于 `topological-metrics-kaggle/external/Betti-Matching-3D/build/betti_matching*.so`。若缺失：
+
+```bash
+cd topological-metrics-kaggle && make build-betti
+```
+
+### Topology 微调训练
+
+脚本：`src/scripts/train_patch_topo.py`
+
+从 patch checkpoint 出发，添加 topology 正则项：`total_loss = base_loss + TOPO_WEIGHT * topo_loss`
+
+**建议起始配置**（每步 full topo 不卡训练）：
+
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| `TOPO_DOWNSAMPLE` | 4 | 主要 runtime 控制杆 |
+| `TOPO_MAX_SAMPLES` | BATCH_SIZE | 全 batch 计算 |
+| `TOPO_EVERY_N_STEPS` | 1 | 每步计算 |
+| `TOPO_WEIGHT` | 0.01~0.1 | 先小后大 |
+
+> 如需更强 topo 压力，优先提高 `TOPO_WEIGHT`，其次才将 `TOPO_DOWNSAMPLE` 从 4→2（会显著变慢）。
+
+> 关键约束（Full-Res 场景）：
+> - **必须用真实场景**：从真实 patch 数据 + 真实模型输出计算 topo loss。
 > - **必须 full‑res 等价**：`downsample=1`（不允许 downsample）。
-> - 优化只能做“实现/调度层面”的等价优化：不改变 loss 定义、不删项、不做近似。
+> - 优化只能做"实现/调度层面"的等价优化：不改变 loss 定义、不删项、不做近似。
 
 ---
 
@@ -70,7 +103,7 @@ loss 的关键参数（训练语义相关）：
     - unmatched pair 数量变化/比例
     - `compute_matching` 时间变化/比例
 
-> topo benchmark 脚本的集中归档索引见：`docs/topo_benchmarks.md`
+
 
 ---
 
