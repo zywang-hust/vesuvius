@@ -14,12 +14,6 @@ scikit-image
 # I/O
 tifffile
 
-# Metrics
-edt
-surface-distance
-cc3d
-dijkstra3d
-
 # Logging
 wandb
 tqdm
@@ -32,3 +26,9 @@ plotly
 requests
 numcodecs
 rich
+
+# Evaluation (optional, 训练不需要)
+# edt
+# connected-components-3d    # import cc3d
+# dijkstra3d
+# surface-distance
