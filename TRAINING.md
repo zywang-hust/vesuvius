@@ -1,6 +1,6 @@
 # Patch Training 全流程指南
 
-> SegResNetDS 160³ patch · 8×A800 DDP · 5-Fold
+> SegResNetDS 192³ patch · 8×A800 DDP · Fold0
 
 ---
 
@@ -82,30 +82,23 @@ python -c "import json; d=json.load(open('../../data/kfold_splits.json')); [prin
 
 ### 训练单个 Fold（例如 fold0）
 
-修改 `src/scripts/train_patch.py` 第 91 行：
-
-```python
-FOLDS = [0]          # 只训练 fold0
-# FOLDS = [0,1,2,3,4]  # 训练全部 5 折
-```
-
-启动：
+当前已硬编码为 `FOLDS = [0]`，直接启动即可：
 
 ```bash
 cd src/scripts
 torchrun --nproc_per_node=8 train_patch.py
 ```
 
-> **单卡调试**：将第 103 行 `NUM_DEVICES = 8` 改为 `1`，直接 `python train_patch.py`。
+> **单卡调试**：将第 104 行 `NUM_DEVICES = 8` 改为 `1`，直接 `python train_patch.py`。
 
 ### 关键配置一览
 
 | 参数 | 值 | 位置 |
 |------|----|----|
-| `PATCH_SIZE` | `(160,160,160)` | L50 |
-| `BATCH_SIZE` | `12` | L57 |
-| `NUM_DEVICES` | `8` | L103 |
-| `Effective Batch` | `12×1×8 = 96` | |
+| `PATCH_SIZE` | `(192,192,192)` | L50 |
+| `BATCH_SIZE` | `8` | L57 |
+| `NUM_DEVICES` | `8` | L104 |
+| `Effective Batch` | `8×1×8 = 64` | |
 | `NUM_EPOCHS` | `200` | L56 |
 | `LEARNING_RATE` | `5e-4` | L59 |
 | `PRECISION` | `16-mixed` | L63 |
@@ -114,7 +107,7 @@ torchrun --nproc_per_node=8 train_patch.py
 ### 输出
 
 ```
-logs/segresnetds_patch160_f32_b12x1x8_fold0_MMDD_HHMM/
+logs/segresnetds_patch192_f32_b8x1x8_fold0_MMDD_HHMM/
 └── checkpoints/
     ├── epoch_XXX_dice_X.XXXX.ckpt   # top-3
     └── last.ckpt
