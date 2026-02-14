@@ -244,6 +244,8 @@ def train_fold(fold):
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
 
+    torch.set_float32_matmul_precision("medium")
+
     # 根据设备数选择策略
     if NUM_DEVICES > 1:
         strategy = DDPStrategy(
@@ -271,9 +273,7 @@ def train_fold(fold):
         benchmark=True,
     )
 
-    torch.set_float32_matmul_precision("medium")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+
 
     print("\n" + "=" * 60)
     print(f"Patch-based Training - SegResNetDS (DDP)")

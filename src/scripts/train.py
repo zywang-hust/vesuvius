@@ -222,6 +222,8 @@ def main():
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
 
+    torch.set_float32_matmul_precision("medium")
+
     trainer = pl.Trainer(
         max_epochs=MAX_EPOCHS,
         accelerator="gpu",
@@ -245,9 +247,7 @@ def main():
         benchmark=True,
     )
 
-    torch.set_float32_matmul_precision("medium")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+
 
     print("\n" + "=" * 60)
     print(f"Local Training - SegResNetDS {MODEL_INPUT_SIZE}³")

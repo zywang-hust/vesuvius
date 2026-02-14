@@ -356,12 +356,7 @@ def main():
     if CUDNN_BENCHMARK:
         torch.backends.cudnn.benchmark = True
     if ENABLE_TF32:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        try:
-            torch.set_float32_matmul_precision("high")
-        except Exception:
-            pass
+        torch.set_float32_matmul_precision("high")
 
     files = sorted(list(TEST_DIR.glob("*.tif")))
     if USE_TRAIN_FOR_TEST and len(files) > TRAIN_TEST_LIMIT:
