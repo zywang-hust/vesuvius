@@ -16,6 +16,7 @@ Patch-based 训练脚本 - nnUNet 风格 (多卡 DDP 支持)
 import os
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["WANDB_API_KEY"] = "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"
 
 import subprocess
 import sys
@@ -47,14 +48,14 @@ DATA_DIR = "../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (160, 160, 160)  # 192³ patch 训练
+PATCH_SIZE = (192, 192, 192)
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 50 # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
-BATCH_SIZE = 12
+BATCH_SIZE = 8
 ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 8 * 1 * 8 = 64
 LEARNING_RATE = 5e-4  # 160³ 训练，降低学习率
 WEIGHT_DECAY = 1e-4
@@ -88,7 +89,7 @@ VAL_SEED = 42  # 验证时的随机种子（固定以保证指标可比）
 # K-Fold 交叉验证
 # 列表: 顺序训练所有 fold, 如 [0,1,2,3,4]
 # 设 None 则走 VAL_RATIO 模式
-FOLDS = [0, 1, 2, 3, 4]
+FOLDS = [0]
 KFOLD_FILE = str(Path(__file__).parent.parent.parent / "data" / "kfold_splits.json")
 
 # DataLoader

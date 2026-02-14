@@ -250,17 +250,21 @@ def main():
 
     t_start = time.perf_counter()
 
-    # 单进程处理（因为需要收集 class_locations）
-    for task in tqdm(tasks, desc="Processing"):
-        vol_id, ok, msg, elapsed, class_locs = process_single(task)
-        if ok:
-            success += 1
-            total_time += elapsed
-            all_class_locations[str(vol_id)] = class_locs
-            tqdm.write(f"  {vol_id}: {msg}")
-        else:
-            failed += 1
-            tqdm.write(f"FAILED {vol_id}: {msg}")
+    # 多进程并行处理
+    with mp.Pool(processes=num_workers) as pool:
+        for vol_id, ok, msg, elapsed, class_locs in tqdm(
+            pool.imap_unordered(process_single, tasks),
+            total=len(tasks),
+            desc="Processing",
+        ):
+            if ok:
+                success += 1
+                total_time += elapsed
+                all_class_locations[str(vol_id)] = class_locs
+                tqdm.write(f"  {vol_id}: {msg}")
+            else:
+                failed += 1
+                tqdm.write(f"FAILED {vol_id}: {msg}")
 
     wall_time = time.perf_counter() - t_start
 
