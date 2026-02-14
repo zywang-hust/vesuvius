@@ -1,0 +1,39 @@
+# =============================================================
+# Vesuvius Challenge - Surface Detection
+# =============================================================
+# Topological metrics (local package, 需单独安装):
+#   cd topological-metrics-kaggle && pip install -e .
+# =============================================================
+
+# ── Core Deep Learning ───────────────────────────────────────
+torch
+pytorch-lightning
+monai
+
+# ── Numerical / Scientific ───────────────────────────────────
+numpy
+scipy
+pandas
+scikit-image
+
+# ── 3D Medical Image I/O ─────────────────────────────────────
+tifffile
+
+# ── Evaluation Metrics ───────────────────────────────────────
+edt
+surface-distance
+cc3d
+dijkstra3d
+
+# ── Logging & Experiment Tracking ────────────────────────────
+wandb
+tqdm
+
+# ── Visualization ────────────────────────────────────────────
+matplotlib
+plotly
+
+# ── SSL Data Pipeline (src/scripts/ssl/) ─────────────────────
+requests
+numcodecs
+rich
