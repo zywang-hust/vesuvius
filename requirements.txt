@@ -1,6 +1,7 @@
 # Vesuvius Challenge - Surface Detection
+# 训练流程所需依赖 (preprocess → kfold → train_patch)
 
-# Core
+# Core DL
 torch
 pytorch-lightning
 monai
@@ -18,17 +19,13 @@ tifffile
 wandb
 tqdm
 
-# Visualization
-matplotlib
-plotly
-
-# Data Pipeline
-requests
-numcodecs
-rich
-
-# Evaluation (optional, 训练不需要)
-# edt
-# connected-components-3d    # import cc3d
-# dijkstra3d
-# surface-distance
+# ── 以下为非训练依赖，按需安装 ──────────────────
+# matplotlib          # 可视化
+# plotly              # 可视化
+# requests            # SSL data pipeline
+# numcodecs           # SSL data pipeline
+# rich                # SSL data pipeline
+# edt                 # 评估 (metrics.py)
+# connected-components-3d  # 评估 (import cc3d)
+# dijkstra3d          # 评估
+# surface-distance    # 评估 (metrics.py)
