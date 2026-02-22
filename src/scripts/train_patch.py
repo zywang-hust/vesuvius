@@ -153,6 +153,7 @@ def train_fold(fold):
         out_channels=2,
         init_filters=INIT_FILTERS,
         dsdepth=DS_DEPTH,
+        norm="instance",
     )
     if USE_CHANNELS_LAST_3D:
         model_net = model_net.to(memory_format=torch.channels_last_3d)

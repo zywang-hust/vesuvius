@@ -189,7 +189,7 @@ class PatchDataModule(pl.LightningDataModule):
             vol_ids=self.val_vol_ids,
             class_locations=self.class_locations,
             patch_size=self.patch_size,
-            oversample_foreground_percent=0.33,  # 与训练集一致
+            oversample_foreground_percent=0.0,  # 验证集不做前景过采样
             num_patches=self.val_patches,
             batch_size=self.val_batch_size,
             is_train=False,

@@ -351,10 +351,22 @@ class VesuviusSegmentationModule(pl.LightningModule):
         return {"val_loss": loss_val, "val_dice": dice}
 
     def configure_optimizers(self):
+        decay_params = []
+        no_decay_params = []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim == 1 or name.endswith(".bias") or "norm" in name.lower():
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+
         optimizer = AdamW(
-            self.parameters(),
+            [
+                {"params": decay_params, "weight_decay": self.hparams.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
             lr=self.hparams.lr,
-            weight_decay=self.hparams.weight_decay,
         )
 
         # Warmup: 线性增长到 base_lr
