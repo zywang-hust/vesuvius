@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-生成 5-Fold 交叉验证划分文件
+生成 K-Fold 交叉验证划分文件
 
 输出: data/kfold_splits.json
 
@@ -19,7 +19,7 @@ from data.kfold import generate_kfold_splits, save_kfold_splits, print_fold_summ
 
 
 # ==================== 配置 ====================
-N_FOLDS = 5
+N_FOLDS = 10
 
 SCRIPT_DIR = Path(__file__).parent
 DATA_ROOT = SCRIPT_DIR.parent.parent / "data"

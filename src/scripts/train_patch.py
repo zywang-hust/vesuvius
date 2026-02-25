@@ -48,15 +48,15 @@ DATA_DIR = "../../data/npy_fullres"
 CLASS_LOCATIONS_FILE = "class_locations.pkl"
 
 # Patch 采样
-PATCH_SIZE = (192, 192, 192)
+PATCH_SIZE = (160, 160, 160)
 OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
 ITERATIONS_PER_EPOCH = 50 # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
-BATCH_SIZE = 8
-ACCUMULATE_GRAD_BATCHES = 1  # effective batch = 8 * 1 * 8 = 64
+BATCH_SIZE = 6
+ACCUMULATE_GRAD_BATCHES = 2  # effective batch = 6 * 2 * 8 = 96
 LEARNING_RATE = 5e-4  # 160³ 训练，降低学习率
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
@@ -250,8 +250,8 @@ def train_fold(fold):
     # 根据设备数选择策略
     if NUM_DEVICES > 1:
         strategy = DDPStrategy(
-            find_unused_parameters=False,
-            static_graph=True,
+            find_unused_parameters=True,
+            static_graph=False,
             gradient_as_bucket_view=True,
         )
     else:
