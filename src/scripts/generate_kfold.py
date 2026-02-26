@@ -19,7 +19,7 @@ from data.kfold import generate_kfold_splits, save_kfold_splits, print_fold_summ
 
 
 # ==================== 配置 ====================
-N_FOLDS = 10
+N_FOLDS = 5
 
 SCRIPT_DIR = Path(__file__).parent
 DATA_ROOT = SCRIPT_DIR.parent.parent / "data"

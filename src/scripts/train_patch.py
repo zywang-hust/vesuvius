@@ -53,10 +53,10 @@ OVERSAMPLE_FOREGROUND_PERCENT = 0.33  # nnUNet 默认
 IGNORE_LABEL = 2
 
 # 训练 (对齐原版 train.py)
-ITERATIONS_PER_EPOCH = 50 # 每 epoch 的迭代次数 (每个 GPU)
+ITERATIONS_PER_EPOCH = 200 # 每 epoch 的迭代次数 (每个 GPU)
 NUM_EPOCHS = 200
 BATCH_SIZE = 6
-ACCUMULATE_GRAD_BATCHES = 2  # effective batch = 6 * 2 * 8 = 96
+ACCUMULATE_GRAD_BATCHES = 4  # effective batch = 6 * 4 * 4 = 96
 LEARNING_RATE = 5e-4  # 160³ 训练，降低学习率
 WEIGHT_DECAY = 1e-4
 WARMUP_EPOCHS = 10
@@ -101,7 +101,7 @@ ENABLE_PROFILING = True
 PROFILE_LOG_EVERY = 20
 
 # 多卡配置 (设为 1 则退化到单卡)
-NUM_DEVICES = 8
+NUM_DEVICES = 4
 NUM_NODES = 1
 
 # WandB
