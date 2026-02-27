@@ -5,6 +5,8 @@
 torch
 pytorch-lightning
 monai
+keras>=3.0.0
+medicai @ git+https://github.com/innat/medic-ai.git
 
 # Scientific
 numpy
