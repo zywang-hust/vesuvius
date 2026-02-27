@@ -32,9 +32,9 @@ from pytorch_lightning.callbacks import (
 )
 from pytorch_lightning.loggers import WandbLogger
 from pytorch_lightning.strategies import DDPStrategy
-from monai.networks.nets import SegResNetDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.models import build_model
 from core.lightning_module import VesuviusSegmentationModule
 from core.callbacks import StepProfiler
 from data.augmentations import get_train_transforms, get_val_transforms
@@ -70,10 +70,19 @@ USE_CHANNELS_LAST_3D = True
 EARLY_STOP_PATIENCE = 40
 EARLY_STOP_MIN_DELTA = 0.001
 
-# 模型 (SegResNetDS)
-INIT_FILTERS = 32
-DS_DEPTH = 3
-DS_WEIGHTS = [1.0, 0.5, 0.25]
+# 模型 (TransUNet + SEResNeXt101)
+MODEL_NAME = "transunet_seresnext101"
+DS_WEIGHTS = [1.0]
+
+# TransUNet + SEResNeXt101 (无 deep supervision)
+TRANSUNET_ENCODER_DEPTH = 5
+TRANSUNET_NUM_VIT_LAYERS = 8
+TRANSUNET_NUM_HEADS = 8
+TRANSUNET_NUM_QUERIES = 100
+TRANSUNET_EMBED_DIM = 384
+TRANSUNET_MLP_DIM = 768
+TRANSUNET_DROPOUT_RATE = 0.1
+TRANSUNET_DECODER_FILTERS = (256, 128, 64, 32, 16)
 
 # Loss (对齐原版)
 FOCAL_GAMMA = 2.0
@@ -147,15 +156,21 @@ def train_fold(fold):
     dm.setup()
 
     # Model
-    model_net = SegResNetDS(
-        spatial_dims=3,
+    model_net = build_model(
+        name=MODEL_NAME,
         in_channels=1,
         out_channels=2,
-        init_filters=INIT_FILTERS,
-        dsdepth=DS_DEPTH,
+        transunet_input_shape=PATCH_SIZE,
+        transunet_encoder_name="seresnext101",
+        transunet_encoder_depth=TRANSUNET_ENCODER_DEPTH,
+        transunet_num_vit_layers=TRANSUNET_NUM_VIT_LAYERS,
+        transunet_num_heads=TRANSUNET_NUM_HEADS,
+        transunet_num_queries=TRANSUNET_NUM_QUERIES,
+        transunet_embed_dim=TRANSUNET_EMBED_DIM,
+        transunet_mlp_dim=TRANSUNET_MLP_DIM,
+        transunet_dropout_rate=TRANSUNET_DROPOUT_RATE,
+        transunet_decoder_filters=TRANSUNET_DECODER_FILTERS,
     )
-    if USE_CHANNELS_LAST_3D:
-        model_net = model_net.to(memory_format=torch.channels_last_3d)
 
     loss_fn = DiceFocalLoss(
         ignore_index=IGNORE_LABEL,
@@ -180,7 +195,7 @@ def train_fold(fold):
     timestamp = datetime.now().strftime("%m%d_%H%M")
     fold_tag = f"_fold{fold}" if fold is not None else ""
     run_name = (
-        f"segresnetds_patch{PATCH_SIZE[0]}_f{INIT_FILTERS}"
+        f"{MODEL_NAME}_patch{PATCH_SIZE[0]}"
         f"_b{BATCH_SIZE}x{ACCUMULATE_GRAD_BATCHES}x{NUM_DEVICES}{fold_tag}_{timestamp}"
     )
 
@@ -226,10 +241,8 @@ def train_fold(fold):
         )
 
     hparams = {
-        "model": "SegResNetDS",
+        "model": MODEL_NAME,
         "patch_size": PATCH_SIZE,
-        "init_filters": INIT_FILTERS,
-        "ds_depth": DS_DEPTH,
         "ds_weights": DS_WEIGHTS,
         "batch_size": BATCH_SIZE,
         "accumulate": ACCUMULATE_GRAD_BATCHES,
@@ -241,6 +254,16 @@ def train_fold(fold):
         "oversample_foreground": OVERSAMPLE_FOREGROUND_PERCENT,
         "num_devices": NUM_DEVICES,
         "fold": fold,
+        "transunet_encoder": "seresnext101",
+        "transunet_encoder_depth": TRANSUNET_ENCODER_DEPTH,
+        "transunet_num_vit_layers": TRANSUNET_NUM_VIT_LAYERS,
+        "transunet_num_heads": TRANSUNET_NUM_HEADS,
+        "transunet_num_queries": TRANSUNET_NUM_QUERIES,
+        "transunet_embed_dim": TRANSUNET_EMBED_DIM,
+        "transunet_mlp_dim": TRANSUNET_MLP_DIM,
+        "transunet_dropout_rate": TRANSUNET_DROPOUT_RATE,
+        "transunet_decoder_filters": TRANSUNET_DECODER_FILTERS,
+        "deep_supervision": False,
     }
     if is_rank0 and wandb_logger is not None:
         wandb_logger.log_hyperparams(hparams)
@@ -277,7 +300,7 @@ def train_fold(fold):
 
 
     print("\n" + "=" * 60)
-    print(f"Patch-based Training - SegResNetDS (DDP)")
+    print(f"Patch-based Training - {MODEL_NAME} (DDP)")
     if fold is not None:
         print(f"  Fold {fold}")
     print("=" * 60)
@@ -292,7 +315,14 @@ def train_fold(fold):
     print(f"Val Patches:      {VAL_PATCHES} (fixed seed={VAL_SEED})")
     print(f"Val Batch:        {VAL_BATCH_SIZE}")
     print("-" * 60)
-    print(f"Model:            SegResNetDS (filters={INIT_FILTERS}, depth={DS_DEPTH})")
+    print("Model:            TransUNet + SEResNeXt101 (no deep supervision)")
+    print(
+        "TransUNet:        "
+        f"depth={TRANSUNET_ENCODER_DEPTH}, vit={TRANSUNET_NUM_VIT_LAYERS}, "
+        f"heads={TRANSUNET_NUM_HEADS}, embed={TRANSUNET_EMBED_DIM}, "
+        f"mlp={TRANSUNET_MLP_DIM}, queries={TRANSUNET_NUM_QUERIES}, "
+        f"dropout={TRANSUNET_DROPOUT_RATE}"
+    )
     print(f"Loss:             DiceFocalLoss(γ={FOCAL_GAMMA}, α={FOCAL_ALPHA})")
     print(f"Data:             {data_dir}")
     print("=" * 60 + "\n")

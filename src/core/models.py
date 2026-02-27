@@ -7,8 +7,10 @@ Supported models:
 - SegResNet: Lightweight SegResNet
 - SegResNetDS: SegResNet with Deep Supervision
 - MedNeXt: ConvNeXt-based medical segmentation (2023)
+- TransUNet (medicai torch backend) + SEResNeXt101
 """
 
+import os
 import torch
 import torch.nn as nn
 from pathlib import Path
@@ -20,6 +22,44 @@ SWINUNETR_PRETRAINED = PRETRAINED_DIR / "swinunetr_ssl_pretrained.pt"
 
 # Download URL for pretrained weights
 SWINUNETR_PRETRAINED_URL = "https://github.com/Project-MONAI/MONAI-extra-test-data/releases/download/0.8.1/swin_unetr.base_5000ep_f48_lr2e-4_pretrained.pt"
+
+
+class MedicaiTorchAdapter(nn.Module):
+    """
+    Wrap a Keras(backend=torch) segmentation model to PyTorch channel-first I/O.
+
+    Input:  (B, C, D, H, W)
+    Output: (B, C, D, H, W) or list[(B, C, D, H, W), ...]
+    """
+
+    def __init__(self, keras_model):
+        super().__init__()
+        self.keras_model = keras_model
+
+    @staticmethod
+    def _to_channel_first(tensor: torch.Tensor) -> torch.Tensor:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                "medicai model output must be torch.Tensor when KERAS_BACKEND=torch."
+            )
+        if tensor.dim() != 5:
+            raise ValueError(
+                f"Expected 5D tensor from medicai model, got shape {tuple(tensor.shape)}"
+            )
+        return tensor.permute(0, 4, 1, 2, 3).contiguous()
+
+    def forward(self, x: torch.Tensor):
+        if x.dim() != 5:
+            raise ValueError(
+                f"Expected 5D input (B,C,D,H,W), got shape {tuple(x.shape)}"
+            )
+        # medicai keras models use channel-last convention.
+        x_cl = x.permute(0, 2, 3, 4, 1).contiguous()
+        out = self.keras_model(x_cl)
+
+        if isinstance(out, (list, tuple)):
+            return [self._to_channel_first(o) for o in out]
+        return self._to_channel_first(out)
 
 
 def load_swinunetr_pretrained(
@@ -100,12 +140,24 @@ def build_model(
     # SegResNet params (Baseline model)
     init_filters: int = 16,
     dropout_prob: float = 0.2,
+    # TransUNet (medicai torch backend) params
+    transunet_input_shape: tuple = (160, 160, 160),
+    transunet_encoder_name: str = "seresnext101",
+    transunet_encoder_depth: int = 5,
+    transunet_num_vit_layers: int = 8,
+    transunet_num_heads: int = 8,
+    transunet_num_queries: int = 100,
+    transunet_embed_dim: int = 384,
+    transunet_mlp_dim: int = 768,
+    transunet_dropout_rate: float = 0.1,
+    transunet_decoder_filters: tuple = (256, 128, 64, 32, 16),
 ):
     """
     Build segmentation model - 支持 Baseline SegResNet
 
     Args:
-        name: "unet", "swinunetr", or "segresnet"
+        name: "unet", "swinunetr", "segresnet", "segresnetds", "mednext",
+            or "transunet_seresnext101"
         in_channels: Input channels (1 for grayscale CT)
         out_channels: Output channels (2 for baseline: bg + fg)
 
@@ -193,9 +245,45 @@ def build_model(
             init_filters=init_filters,
         )
 
+    elif name == "transunet_seresnext101":
+        # Keras 3 + medicai (torch backend) wrapped for PyTorch channel-first pipeline.
+        os.environ.setdefault("KERAS_BACKEND", "torch")
+        try:
+            import keras
+            from medicai.models import TransUNet
+        except Exception as e:
+            raise ImportError(
+                "transunet_seresnext101 requires `keras` and `medicai` installed. "
+                "Please install dependencies and set KERAS_BACKEND=torch."
+            ) from e
+
+        if keras.config.backend() != "torch":
+            raise RuntimeError(
+                f"KERAS_BACKEND must be 'torch' for transunet_seresnext101, "
+                f"but got '{keras.config.backend()}'."
+            )
+
+        keras_model = TransUNet(
+            input_shape=tuple(transunet_input_shape) + (in_channels,),
+            encoder_name=transunet_encoder_name,
+            encoder_depth=transunet_encoder_depth,
+            num_classes=out_channels,
+            classifier_activation=None,  # keep logits for DiceFocalLoss
+            num_vit_layers=transunet_num_vit_layers,
+            num_heads=transunet_num_heads,
+            num_queries=transunet_num_queries,
+            embed_dim=transunet_embed_dim,
+            mlp_dim=transunet_mlp_dim,
+            dropout_rate=transunet_dropout_rate,
+            decoder_filters=transunet_decoder_filters,
+        )
+        return MedicaiTorchAdapter(keras_model)
+
     else:
         raise ValueError(
-            f"Unknown model: {name}. Choose 'unet', 'swinunetr', 'segresnet', 'segresnetds', or 'mednext'."
+            "Unknown model: "
+            f"{name}. Choose 'unet', 'swinunetr', 'segresnet', "
+            "'segresnetds', 'mednext', or 'transunet_seresnext101'."
         )
 
 
